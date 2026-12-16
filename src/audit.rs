@@ -2010,6 +2010,14 @@ pub fn load_snapshot(path: &Path) -> Result<Snapshot, String> {
         .ok_or_else(|| "O inventário está danificado ou é de um formato não suportado.".into())
 }
 
+/// Temporary folder by its full name: `TEMP` may hold a short one, such as `RUNNER~1`, and the
+/// cleanup refuses paths that resolve to another name.
+#[cfg(test)]
+pub fn test_dir() -> PathBuf {
+    let dir = env::temp_dir().canonicalize().unwrap();
+    PathBuf::from(clean_path_str(&dir.to_string_lossy()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2054,7 +2062,7 @@ mod tests {
     fn old_baseline_recovers_alias_after_installation_is_gone() {
         let base = env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir)
+            .unwrap_or_else(test_dir)
             .join(format!(
                 "alias-{}",
                 std::time::SystemTime::now()
@@ -2173,7 +2181,7 @@ mod tests {
     fn scans_game_data_without_extra_paths_and_reuses_old_baseline() {
         let base = env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| env::temp_dir().join("rastro-tests"));
+            .unwrap_or_else(|| test_dir().join("rastro-tests"));
         let unique = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -2315,7 +2323,7 @@ mod tests {
     fn snapshot_report_roundtrip_and_symbol_only_name() {
         let folder = env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| env::temp_dir().join("rastro-tests-roundtrip"));
+            .unwrap_or_else(|| test_dir().join("rastro-tests-roundtrip"));
         let s = Snapshot {
             schema: 2,
             program: Program {
@@ -2513,7 +2521,7 @@ mod tests {
 
     #[test]
     fn named_folders_need_the_exact_name_and_a_direct_place() {
-        let dir = env::temp_dir().join(format!("rastro-nomes-{}", std::process::id()));
+        let dir = test_dir().join(format!("rastro-nomes-{}", std::process::id()));
         for folder in [
             "Vale Norte",
             "vale-norte-updater",
@@ -2545,7 +2553,7 @@ mod tests {
 
     #[test]
     fn waits_for_the_uninstaller_to_finish_deleting() {
-        let dir = env::temp_dir().join(format!("rastro-espera-{}", std::process::id()));
+        let dir = test_dir().join(format!("rastro-espera-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let files: Vec<_> = (0..6).map(|i| dir.join(format!("{i}.bin"))).collect();
         for file in &files {
@@ -2579,7 +2587,7 @@ mod tests {
 
     #[test]
     fn parallel_walk_finds_every_match_once_and_honours_cancel_and_exclusions() {
-        let base = env::temp_dir().join(format!(
+        let base = test_dir().join(format!(
             "rastro-walk-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)

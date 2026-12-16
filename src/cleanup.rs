@@ -685,7 +685,7 @@ mod tests {
     fn prepare_counts_saves_and_rejects_active_or_shared_folders() {
         let base = std::env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(crate::audit::test_dir);
         let unique = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn folder_named_without_the_version_needs_the_analysis_and_no_other_version() {
-        let root = std::env::temp_dir().join(format!("rastro-versao-{}", std::process::id()));
+        let root = crate::audit::test_dir().join(format!("rastro-versao-{}", std::process::id()));
         let folder = root.join("Vale Norte");
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("jogo.exe"), b"123").unwrap();
@@ -779,7 +779,7 @@ mod tests {
     fn prepare_orphan_validates_unicode_trailing_slash_and_rejects_critical_dirs() {
         let base = std::env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
+            .unwrap_or_else(crate::audit::test_dir);
         let unique = std::time::SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn canonical_and_reparse_rejects_junction_when_present() {
-        let base = std::env::temp_dir().join(format!(
+        let base = crate::audit::test_dir().join(format!(
             "rastro-junction-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -902,7 +902,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("rastro-{tag}-{unique}"));
+        let dir = crate::audit::test_dir().join(format!("rastro-{tag}-{unique}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }

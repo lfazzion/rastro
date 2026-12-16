@@ -2183,7 +2183,7 @@ mod tests {
 
     #[test]
     fn saved_steam_subfolder_does_not_attribute_uninstalled_game_to_steam() {
-        let base = env::temp_dir().join(format!(
+        let base = crate::audit::test_dir().join(format!(
             "rastro-saved-steam-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2230,7 +2230,7 @@ mod tests {
     fn scans_and_groups_orphans_with_preview_and_portable_detection() {
         let base = env::var_os("RASTRO_TEST_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir)
+            .unwrap_or_else(crate::audit::test_dir)
             .join(format!(
                 "rastro-orphans-{}",
                 std::time::SystemTime::now()
@@ -2308,7 +2308,7 @@ mod tests {
 
     #[test]
     fn empty_orphan_folders_have_empty_preview_and_search_validates_query_length() {
-        let base = env::temp_dir().join(format!(
+        let base = crate::audit::test_dir().join(format!(
             "rastro-empty-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2348,7 +2348,7 @@ mod tests {
 
     #[test]
     fn ignore_list_roundtrip() {
-        let base = env::temp_dir().join(format!(
+        let base = crate::audit::test_dir().join(format!(
             "rastro-ignore-{}",
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
