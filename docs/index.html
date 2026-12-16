@@ -14,16 +14,24 @@
 <meta property="og:description" content="Encontre as sobras de programas desinstalados no Windows e envie para a Lixeira.">
 <meta property="og:image" content="https://lfazzion.github.io/rastro/imagens/sobras-claro.png">
 <meta property="og:url" content="https://lfazzion.github.io/rastro/">
+<script>try{const t=localStorage.getItem('tema');if(t)document.documentElement.dataset.tema=t}catch{}</script>
 <style>
-:root{--bg:#f7f8fb;--card:#fff;--ink:#14171f;--soft:#4a5162;--line:#dde1e9;--accent:#086e50;--btn:#14171f;--btn-ink:#fff}
-@media(prefers-color-scheme:dark){:root{--bg:#0d0f13;--card:#16181e;--ink:#f1f3f7;--soft:#b2b7c3;--line:#2c303a;--accent:#34d399;--btn:#f1f3f7;--btn-ink:#14171f}}
+:root{color-scheme:light dark;--bg:#f7f8fb;--card:#fff;--ink:#14171f;--soft:#4a5162;--line:#dde1e9;--accent:#086e50;--btn:#14171f;--btn-ink:#fff}
+@media(prefers-color-scheme:dark){:root:not([data-tema=claro]){--bg:#0d0f13;--card:#16181e;--ink:#f1f3f7;--soft:#b2b7c3;--line:#2c303a;--accent:#34d399;--btn:#f1f3f7;--btn-ink:#14171f}}
+:root[data-tema=escuro]{color-scheme:dark;--bg:#0d0f13;--card:#16181e;--ink:#f1f3f7;--soft:#b2b7c3;--line:#2c303a;--accent:#34d399;--btn:#f1f3f7;--btn-ink:#14171f}
+:root[data-tema=claro]{color-scheme:light}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Segoe UI",system-ui,sans-serif}
 main,header,footer{max-width:960px;margin:auto;padding:0 24px}
 header{display:flex;align-items:center;gap:12px;padding-top:24px;font-weight:600;font-size:20px}
 header a{margin-left:auto;font-size:16px;font-weight:400}
 a{color:var(--accent)}
-a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:4px}
+#tema{display:grid;place-items:center;flex:none;width:40px;height:40px;padding:0;border:1px solid var(--line);border-radius:10px;background:var(--card);color:var(--ink);cursor:pointer}
+#tema:hover{border-color:var(--soft)}
+#tema[hidden],#tema svg[hidden]{display:none}
+@media(max-width:380px){header{gap:10px}header a{font-size:14px}}
+@media(max-width:350px){header a span{display:none}}
+a:focus-visible,summary:focus-visible,#tema:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:4px}
 .hero{padding:64px 0 40px}
 h1{font-size:clamp(24px,7.6vw,50px);line-height:1.12;letter-spacing:-.02em;margin:0 0 18px}
 h2{font-size:28px;line-height:1.25;margin:72px 0 16px}
@@ -44,7 +52,7 @@ footer{margin-top:80px;padding-top:24px;padding-bottom:40px;border-top:1px solid
 </style>
 </head>
 <body>
-<header><img src="icone.png" alt="" width="36" height="36" style="width:36px;border:0;border-radius:0">Rastro<a href="https://github.com/lfazzion/rastro">Código no GitHub</a></header>
+<header><img src="icone.png" alt="" width="36" height="36" style="width:36px;border:0;border-radius:0">Rastro<a href="https://github.com/lfazzion/rastro"><span>Código no </span>GitHub</a><button id="tema" type="button" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z"/></svg><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg></button></header>
 <main>
 <section class="hero">
 <h1>O programa saiu.<br>Os arquivos dele, não.</h1>
@@ -88,5 +96,36 @@ footer{margin-top:80px;padding-top:24px;padding-bottom:40px;border-top:1px solid
 <details><summary>O Rastro pode errar?</summary><p>Pode. Ele ainda está em desenvolvimento e pode listar algo que você usa ou deixar passar uma sobra. Se isso acontecer, <a href="https://github.com/lfazzion/rastro/issues">conte o que aconteceu</a>.</p></details>
 </main>
 <footer>Rastro é distribuído sob a licença MIT.</footer>
+<script>
+const raiz = document.documentElement;
+const botao = document.getElementById('tema');
+const [lua, sol] = botao.children;
+const sistema = matchMedia('(prefers-color-scheme: dark)');
+const escuro = () => raiz.dataset.tema ? raiz.dataset.tema === 'escuro' : sistema.matches;
+
+function mostrar() {
+  lua.toggleAttribute('hidden', escuro());
+  sol.toggleAttribute('hidden', !escuro());
+  botao.title = escuro() ? 'Usar tema claro' : 'Usar tema escuro';
+  botao.setAttribute('aria-label', botao.title);
+  for (const fonte of document.querySelectorAll('picture source')) {
+    fonte.media = escuro() ? 'all' : 'not all';
+  }
+}
+
+botao.addEventListener('click', () => {
+  const tema = escuro() ? 'claro' : 'escuro';
+  // Voltar ao tema do sistema apaga a escolha, e a página volta a acompanhá-lo.
+  const igual = (tema === 'escuro') === sistema.matches;
+  if (igual) delete raiz.dataset.tema; else raiz.dataset.tema = tema;
+  try {
+    if (igual) localStorage.removeItem('tema'); else localStorage.setItem('tema', tema);
+  } catch {}
+  mostrar();
+});
+sistema.addEventListener('change', mostrar);
+botao.hidden = false;
+mostrar();
+</script>
 </body>
 </html>
