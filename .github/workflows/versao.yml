@@ -1,0 +1,34 @@
+# Ao enviar uma tag como v0.1.0, cria um rascunho de versão com o programa pronto para baixar.
+name: Versão
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  publicar:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Conferir se a tag é a versão do Cargo.toml
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -ne "v$version") { throw "A tag $env:GITHUB_REF_NAME não corresponde à versão $version" }
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --release
+      - name: Empacotar
+        run: |
+          New-Item -ItemType Directory pacote | Out-Null
+          Copy-Item target\release\rastro.exe pacote\Rastro.exe
+          Copy-Item LICENSE pacote\LICENSE.txt
+          Copy-Item THIRD-PARTY-NOTICES.txt pacote
+          Compress-Archive pacote\* Rastro-windows-x64.zip
+          $hash = (Get-FileHash Rastro-windows-x64.zip).Hash
+          "$hash  Rastro-windows-x64.zip" | Out-File Rastro-windows-x64.zip.sha256 -Encoding ascii
+      - name: Criar rascunho
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME Rastro-windows-x64.zip Rastro-windows-x64.zip.sha256 --draft --title "Rastro $env:GITHUB_REF_NAME" --notes "Veja CHANGELOG.md."

@@ -1,0 +1,411 @@
+use eframe::{
+    egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, Vec2},
+    epaint::text::{FontInsert, FontPriority, InsertFontFamily},
+};
+use std::{path::PathBuf, sync::Arc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeMode {
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub canvas: Color32,
+    pub rail: Color32,
+    pub surface: Color32,
+    pub surface_hover: Color32,
+    pub surface_active: Color32,
+    pub surface_raised: Color32,
+    pub input_bg: Color32,
+    pub border: Color32,
+    pub border_strong: Color32,
+    pub divider: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub primary_bg: Color32,
+    pub primary_hover: Color32,
+    pub primary_ink: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub accent_ink: Color32,
+    pub warn: Color32,
+    pub warn_soft: Color32,
+    pub danger: Color32,
+    pub danger_solid: Color32,
+    pub danger_solid_hover: Color32,
+    pub danger_soft: Color32,
+    pub info: Color32,
+    pub info_soft: Color32,
+    pub backdrop: Color32,
+}
+
+impl Palette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self::dark(),
+            ThemeMode::Light => Self::light(),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            canvas: Color32::from_rgb(13, 14, 17),
+            rail: Color32::from_rgb(17, 18, 22),
+            surface: Color32::from_rgb(22, 24, 29),
+            surface_hover: Color32::from_rgb(30, 33, 40),
+            surface_active: Color32::from_rgb(34, 38, 47),
+            surface_raised: Color32::from_rgb(26, 28, 34),
+            input_bg: Color32::from_rgb(16, 17, 21),
+            border: Color32::from_rgb(44, 48, 58),
+            border_strong: Color32::from_rgb(104, 110, 126),
+            divider: Color32::from_rgb(29, 31, 38),
+            text_primary: Color32::from_rgb(238, 240, 244),
+            text_secondary: Color32::from_rgb(178, 183, 195),
+            text_muted: Color32::from_rgb(141, 147, 161),
+            primary_bg: Color32::from_rgb(238, 240, 245),
+            primary_hover: Color32::from_rgb(255, 255, 255),
+            primary_ink: Color32::from_rgb(13, 14, 17),
+            accent: Color32::from_rgb(45, 212, 161),
+            accent_soft: Color32::from_rgba_unmultiplied(45, 212, 161, 20),
+            accent_ink: Color32::from_rgb(8, 26, 20),
+            warn: Color32::from_rgb(240, 178, 72),
+            warn_soft: Color32::from_rgba_unmultiplied(240, 178, 72, 22),
+            danger: Color32::from_rgb(248, 122, 132),
+            danger_solid: Color32::from_rgb(196, 43, 60),
+            danger_solid_hover: Color32::from_rgb(176, 34, 50),
+            danger_soft: Color32::from_rgba_unmultiplied(240, 102, 114, 20),
+            info: Color32::from_rgb(126, 148, 248),
+            info_soft: Color32::from_rgba_unmultiplied(126, 148, 248, 20),
+            backdrop: Color32::from_rgba_unmultiplied(5, 6, 8, 185),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            canvas: Color32::from_rgb(248, 249, 251),
+            rail: Color32::from_rgb(241, 242, 246),
+            surface: Color32::from_rgb(255, 255, 255),
+            surface_hover: Color32::from_rgb(243, 244, 248),
+            surface_active: Color32::from_rgb(233, 236, 243),
+            surface_raised: Color32::from_rgb(255, 255, 255),
+            input_bg: Color32::from_rgb(255, 255, 255),
+            border: Color32::from_rgb(224, 227, 234),
+            border_strong: Color32::from_rgb(134, 141, 155),
+            divider: Color32::from_rgb(232, 234, 240),
+            text_primary: Color32::from_rgb(18, 20, 26),
+            text_secondary: Color32::from_rgb(68, 74, 88),
+            text_muted: Color32::from_rgb(92, 99, 114),
+            primary_bg: Color32::from_rgb(22, 24, 30),
+            primary_hover: Color32::from_rgb(38, 42, 52),
+            primary_ink: Color32::from_rgb(255, 255, 255),
+            accent: Color32::from_rgb(8, 110, 80),
+            accent_soft: Color32::from_rgba_unmultiplied(13, 148, 108, 18),
+            accent_ink: Color32::from_rgb(255, 255, 255),
+            warn: Color32::from_rgb(148, 82, 4),
+            warn_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 20),
+            danger: Color32::from_rgb(188, 28, 50),
+            danger_solid: Color32::from_rgb(196, 32, 54),
+            danger_solid_hover: Color32::from_rgb(170, 24, 44),
+            danger_soft: Color32::from_rgba_unmultiplied(214, 40, 62, 16),
+            info: Color32::from_rgb(64, 71, 200),
+            info_soft: Color32::from_rgba_unmultiplied(79, 86, 224, 18),
+            backdrop: Color32::from_rgba_unmultiplied(15, 23, 42, 95),
+        }
+    }
+}
+
+pub fn font_body(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+pub fn font_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("semibold".into()))
+}
+
+pub fn font_mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+fn fonts_dir() -> PathBuf {
+    std::env::var_os("WINDIR")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("Fonts")
+}
+
+/// How far Segoe UI is raised. It leaves more room above the letters than below them, so text
+/// centered by its box would look low beside icons and inside buttons.
+pub const TEXT_RAISE: f32 = 1.0;
+
+fn segoe(bytes: Vec<u8>) -> Arc<FontData> {
+    let mut font = FontData::from_owned(bytes);
+    font.tweak.y_offset = -TEXT_RAISE;
+    font.into()
+}
+
+/// Loads native Windows Segoe UI, Segoe UI Semibold, and Consolas directly from `%WINDIR%\Fonts`
+/// with graceful fallback to egui's bundled fonts so text looks native.
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let fonts_dir = fonts_dir();
+
+    let mut has_regular = false;
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_regular".into(), segoe(bytes));
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            prop.insert(0, "segoe_regular".into());
+        }
+        has_regular = true;
+    }
+
+    let mut semibold_stack = Vec::new();
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisb.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_semibold".into(), segoe(bytes));
+        semibold_stack.push("segoe_semibold".into());
+    } else if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeuib.ttf")) {
+        fonts
+            .font_data
+            .insert("segoe_bold".into(), segoe(bytes));
+        semibold_stack.push("segoe_bold".into());
+    }
+    if has_regular {
+        semibold_stack.push("segoe_regular".into());
+    }
+    if let Some(default_prop) = fonts.families.get(&FontFamily::Proportional) {
+        for name in default_prop {
+            if !semibold_stack.contains(name) {
+                semibold_stack.push(name.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold_stack);
+
+    if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
+        fonts
+            .font_data
+            .insert("consolas".into(), FontData::from_owned(bytes).into());
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.insert(0, "consolas".into());
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+/// Segoe UI has no East Asian characters. These large system fonts are loaded only when a name
+/// on screen needs them.
+#[derive(Default)]
+pub struct EastAsianFonts {
+    ideographs: bool,
+    hangul: bool,
+}
+
+impl EastAsianFonts {
+    pub fn ensure<'a>(&mut self, ctx: &egui::Context, texts: impl Iterator<Item = &'a str>) {
+        for text in texts {
+            for c in text.chars().filter(|c| !c.is_ascii()) {
+                let (loaded, file) = match c {
+                    '\u{3040}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{FF00}'..='\u{FFEF}' => {
+                        (&mut self.ideographs, "msyh.ttc")
+                    }
+                    '\u{1100}'..='\u{11FF}' | '\u{AC00}'..='\u{D7AF}' => {
+                        (&mut self.hangul, "malgun.ttf")
+                    }
+                    _ => continue,
+                };
+                if !std::mem::replace(loaded, true)
+                    && let Ok(bytes) = std::fs::read(fonts_dir().join(file))
+                {
+                    let families = [
+                        FontFamily::Proportional,
+                        FontFamily::Monospace,
+                        FontFamily::Name("semibold".into()),
+                    ];
+                    ctx.add_font(FontInsert::new(
+                        file,
+                        FontData::from_owned(bytes),
+                        families
+                            .into_iter()
+                            .map(|family| InsertFontFamily {
+                                family,
+                                priority: FontPriority::Lowest,
+                            })
+                            .collect(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
+    let p = Palette::for_mode(mode);
+
+    let mut visuals = match mode {
+        ThemeMode::Dark => egui::Visuals::dark(),
+        ThemeMode::Light => egui::Visuals::light(),
+    };
+
+    visuals.panel_fill = p.canvas;
+    visuals.window_fill = p.surface_raised;
+    visuals.faint_bg_color = p.surface;
+    visuals.extreme_bg_color = p.input_bg;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.hyperlink_color = p.accent;
+    visuals.warn_fg_color = p.warn;
+    visuals.error_fg_color = p.danger;
+
+    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.menu_corner_radius = CornerRadius::same(10);
+
+    visuals.selection.bg_fill = p.accent_soft;
+    visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
+
+    visuals.widgets.noninteractive.bg_fill = p.surface;
+    visuals.widgets.noninteractive.weak_bg_fill = p.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text_secondary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = p.surface;
+    visuals.widgets.inactive.weak_bg_fill = p.surface;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = p.surface_hover;
+    visuals.widgets.hovered.weak_bg_fill = p.surface_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.expansion = 0.0;
+
+    visuals.widgets.active.bg_fill = p.surface_active;
+    visuals.widgets.active.weak_bg_fill = p.surface_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.expansion = 0.0;
+
+    visuals.widgets.open.bg_fill = p.surface_hover;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
+    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    style.spacing.window_margin = Margin::same(20);
+    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.floating = true;
+    // Keeps the bar beside the content instead of over it.
+    style.spacing.scroll.floating_allocated_width = 10.0;
+    style.interaction.tooltip_delay = 0.35;
+
+    style
+        .text_styles
+        .insert(TextStyle::Heading, font_semibold(20.0));
+    style.text_styles.insert(TextStyle::Body, font_body(13.5));
+    style
+        .text_styles
+        .insert(TextStyle::Button, font_semibold(13.0));
+    style.text_styles.insert(TextStyle::Small, font_body(11.5));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, font_mono(12.0));
+
+    ctx.set_style(style);
+
+    let sys_theme = match mode {
+        ThemeMode::Dark => egui::SystemTheme::Dark,
+        ThemeMode::Light => egui::SystemTheme::Light,
+    };
+    ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(sys_theme));
+
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(c: Color32) -> f32 {
+        let channel = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// WCAG 2.2 AA: 4.5:1 for text, 3:1 for the outline of controls.
+    #[test]
+    fn both_themes_meet_wcag_aa_contrast() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let p = Palette::for_mode(mode);
+            let surfaces = [
+                p.canvas,
+                p.rail,
+                p.surface,
+                p.surface_raised,
+                p.surface_hover,
+                p.surface_active,
+                p.input_bg,
+            ];
+            for bg in surfaces {
+                for (name, fg) in [
+                    ("text_primary", p.text_primary),
+                    ("text_secondary", p.text_secondary),
+                    ("text_muted", p.text_muted),
+                ] {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= 4.5, "{mode:?} {name} on {bg:?}: {ratio:.2}");
+                }
+            }
+            for bg in [p.canvas, p.surface, p.surface_raised, p.surface_active] {
+                for soft in [
+                    (p.accent, p.accent_soft),
+                    (p.warn, p.warn_soft),
+                    (p.danger, p.danger_soft),
+                    (p.info, p.info_soft),
+                ] {
+                    let ratio = contrast(soft.0, bg.blend(soft.1));
+                    assert!(ratio >= 4.5, "{mode:?} {soft:?} on {bg:?}: {ratio:.2}");
+                }
+            }
+            for bg in [p.canvas, p.surface, p.input_bg] {
+                let ratio = contrast(p.border_strong, bg);
+                assert!(ratio >= 3.0, "{mode:?} border on {bg:?}: {ratio:.2}");
+            }
+            for (fg, bg) in [
+                (p.primary_ink, p.primary_bg),
+                (p.primary_ink, p.primary_hover),
+                (Color32::WHITE, p.danger_solid),
+                (Color32::WHITE, p.danger_solid_hover),
+                (p.accent_ink, p.accent),
+            ] {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "{mode:?} {fg:?} on {bg:?}: {ratio:.2}");
+            }
+        }
+    }
+}

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rastro: remova as sobras de programas desinstalados no Windows</title>
+<meta name="description" content="Programa gratuito para Windows que encontra pastas e arquivos deixados por programas desinstalados e os envia para a Lixeira.">
+<meta name="color-scheme" content="light dark">
+<link rel="canonical" href="https://lfazzion.github.io/rastro/">
+<link rel="icon" href="icone.png" type="image/png">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="pt_BR">
+<meta property="og:title" content="Rastro">
+<meta property="og:description" content="Encontre as sobras de programas desinstalados no Windows e envie para a Lixeira.">
+<meta property="og:image" content="https://lfazzion.github.io/rastro/imagens/sobras-claro.png">
+<meta property="og:url" content="https://lfazzion.github.io/rastro/">
+<style>
+:root{--bg:#f7f8fb;--card:#fff;--ink:#14171f;--soft:#4a5162;--line:#dde1e9;--accent:#086e50;--btn:#14171f;--btn-ink:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d0f13;--card:#16181e;--ink:#f1f3f7;--soft:#b2b7c3;--line:#2c303a;--accent:#34d399;--btn:#f1f3f7;--btn-ink:#14171f}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.6 "Segoe UI",system-ui,sans-serif}
+main,header,footer{max-width:960px;margin:auto;padding:0 24px}
+header{display:flex;align-items:center;gap:12px;padding-top:24px;font-weight:600;font-size:20px}
+header a{margin-left:auto;font-size:16px;font-weight:400}
+a{color:var(--accent)}
+a:focus-visible,summary:focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:4px}
+.hero{padding:64px 0 40px}
+h1{font-size:clamp(32px,6vw,50px);line-height:1.12;letter-spacing:-.02em;margin:0 0 18px;max-width:17ch;text-wrap:balance}
+h2{font-size:28px;line-height:1.25;margin:72px 0 16px}
+h3{font-size:18px;margin:0 0 4px}
+p{margin:0 0 14px;max-width:66ch}
+.lead{font-size:20px;color:var(--soft);max-width:54ch}
+.btn{display:inline-block;margin:14px 0 12px;padding:14px 24px;border-radius:10px;background:var(--btn);color:var(--btn-ink);font-weight:600;text-decoration:none}
+.btn:hover{opacity:.88}
+.small{font-size:15px;color:var(--soft)}
+img{display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:12px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:28px 40px}
+.two p{color:var(--soft);margin:0}
+ol{padding-left:22px;max-width:66ch}li{margin-bottom:10px}
+details{border-top:1px solid var(--line);padding:14px 0}details:last-of-type{border-bottom:1px solid var(--line)}
+summary{cursor:pointer;font-weight:600}details p{margin:10px 0 4px;color:var(--soft)}
+pre{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-x:auto;font:15px/1.5 Consolas,monospace}
+footer{margin-top:80px;padding-top:24px;padding-bottom:40px;border-top:1px solid var(--line);color:var(--soft);font-size:15px}
+</style>
+</head>
+<body>
+<header><img src="icone.png" alt="" width="36" height="36" style="width:36px;border:0;border-radius:0">Rastro<a href="https://github.com/lfazzion/rastro">Código no GitHub</a></header>
+<main>
+<section class="hero">
+<h1>O programa saiu. Os arquivos dele, não.</h1>
+<p class="lead">O Rastro encontra o que programas desinstalados deixaram no Windows, mostra o tamanho de cada sobra e envia para a Lixeira o que você escolher.</p>
+<a class="btn" href="https://github.com/lfazzion/rastro/releases/latest/download/Rastro-windows-x64.zip">Baixar para Windows</a>
+<p class="small">Grátis e de código aberto. Windows 10 ou 11, 64 bits. Sem instalador.</p>
+</section>
+
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="imagens/sobras-escuro.png">
+<img src="imagens/sobras-claro.png" width="1180" height="740" alt="Tela do Rastro com a lista de sobras, o tamanho de cada uma e o conteúdo da pasta selecionada">
+</picture>
+
+<h2>Você decide, e dá para voltar atrás</h2>
+<div class="two">
+<div><h3>Tudo vai para a Lixeira</h3><p>O Rastro não apaga nada de forma definitiva. Se a Lixeira não estiver disponível, ele cancela a remoção.</p></div>
+<div><h3>Jogos salvos têm proteção extra</h3><p>Pastas com saves ou replays recebem um aviso e exigem uma segunda confirmação.</p></div>
+<div><h3>O Registro não é alterado</h3><p>O programa só consulta o Registro. Você pode exportar o que ele encontrou e revisar com calma.</p></div>
+<div><h3>Funciona sem internet</h3><p>Nenhum dado sai do computador, e não é preciso ser administrador.</p></div>
+</div>
+
+<h2>Vai desinstalar algo agora?</h2>
+<p>Selecione o programa e clique em Desinstalar. O Rastro anota os arquivos, abre o desinstalador oficial e, quando ele termina, mostra o que ficou.</p>
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="imagens/desinstalar-escuro.png">
+<img loading="lazy" src="imagens/desinstalar-claro.png" width="1180" height="740" alt="Tela Desinstalar com as etapas Desinstalar e Verificar sobras concluídas">
+</picture>
+
+<h2 id="instalar">Como abrir</h2>
+<ol>
+<li>Baixe o arquivo e extraia a pasta.</li>
+<li>Abra <strong>Rastro.exe</strong>.</li>
+<li>Se aparecer "O Windows protegeu o computador", clique em <strong>Mais informações</strong> e em <strong>Executar assim mesmo</strong>. O aviso aparece porque o programa ainda não tem assinatura digital.</li>
+</ol>
+
+<h2>Perguntas</h2>
+<details><summary>Posso remover tudo o que aparece na lista?</summary><p>Os itens são uma estimativa, então sempre confira cuidadosamente cada um antes de remover. Comece pelos que têm o selo "Provável sobra" e olhe com mais atenção os marcados com "Revisar". Depois, espere alguns dias antes de esvaziar a Lixeira.</p></details>
+<details><summary>Como confiro se o download está íntegro?</summary><p>Rode este comando na pasta do download e compare o resultado com o arquivo .sha256 da <a href="https://github.com/lfazzion/rastro/releases/latest">página de versões</a>:</p><pre>Get-FileHash .\Rastro-windows-x64.zip</pre></details>
+<details><summary>Como desfaço uma remoção?</summary><p>Abra a Lixeira, clique com o botão direito no item e escolha Restaurar.</p></details>
+<details><summary>Como removo o Rastro?</summary><p>Apague o Rastro.exe e a pasta %LOCALAPPDATA%\Rastro, onde ficam as análises e preferências.</p></details>
+<details><summary>O Rastro pode errar?</summary><p>Pode. Ele ainda está em desenvolvimento e pode listar algo que você usa ou deixar passar uma sobra. Se isso acontecer, <a href="https://github.com/lfazzion/rastro/issues">conte o que aconteceu</a>.</p></details>
+</main>
+<footer>Rastro é distribuído sob a licença MIT.</footer>
+</body>
+</html>

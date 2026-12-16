@@ -1,0 +1,28 @@
+name: Problema
+description: Algo não funcionou como deveria
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Caminhos e capturas de tela podem mostrar seu nome de usuário e os programas que você usa. Esconda o que não quiser tornar público.
+  - type: textarea
+    id: descricao
+    attributes:
+      label: O que aconteceu?
+      description: Conte o que você fez, o que esperava e o que apareceu.
+    validations:
+      required: true
+  - type: input
+    id: versao
+    attributes:
+      label: Versão do Rastro
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Versão do Windows
+      placeholder: Windows 11 24H2
+    validations:
+      required: true

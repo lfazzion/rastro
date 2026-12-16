@@ -1,0 +1,7 @@
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = [
+    # Includes the C runtime, so the app runs on a clean Windows without extra installers.
+    "-C", "target-feature=+crt-static",
+    # Loads DLLs only from System32, never from the folder where the app was saved.
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+]

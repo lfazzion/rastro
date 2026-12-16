@@ -1,0 +1,27 @@
+name: Pasta identificada errado
+description: O Rastro apontou como sobra algo em uso, ou deixou passar uma sobra
+labels: [identificação]
+body:
+  - type: input
+    id: programa
+    attributes:
+      label: Programa
+    validations:
+      required: true
+  - type: input
+    id: pasta
+    attributes:
+      label: Pasta
+      description: Troque seu nome de usuário, se quiser.
+      placeholder: C:\Users\usuario\AppData\Local\Exemplo
+    validations:
+      required: true
+  - type: dropdown
+    id: tipo
+    attributes:
+      label: O que houve?
+      options:
+        - O programa está instalado, mas a pasta apareceu como sobra
+        - O programa foi desinstalado, mas a pasta não apareceu
+    validations:
+      required: true
