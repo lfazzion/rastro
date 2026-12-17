@@ -257,8 +257,8 @@ pub fn prepare(path: &Path, s: &Snapshot, apps: &[Program]) -> Result<Plan, Stri
     if !path.is_absolute() || !path.is_dir() || !roots(s).iter().any(|r| r == path) {
         return Err("A pasta não corresponde a uma raiz específica deste aplicativo.".into());
     }
-    if !audit::useful_direct(&path.to_string_lossy()) {
-        return Err("Pasta protegida ou ampla demais para limpeza automática.".into());
+    if let Some(reason) = protected_reason(&path.to_string_lossy(), true) {
+        return Err(reason.into());
     }
     reject_if_installed(&s.program, apps)?;
     let named = path
@@ -510,25 +510,117 @@ fn send_to_recycle_bin(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Why an item must never be sent to the Recycle Bin, whatever screen asks for it. The Disco
+/// screen lists the whole drive, so this has to cover what the leftover search never offers.
+pub fn protected_reason(path: &str, is_dir: bool) -> Option<&'static str> {
+    const SYSTEM: &str = "Pertence ao Windows e não pode ser removido pelo Rastro.";
+    const STORE: &str = "Pertence à Microsoft Store. Remova o aplicativo pelo Windows.";
+    const INSTALLERS: &str = "Guarda instaladores que o Windows usa para reparar e remover programas.";
+    const ROOT: &str = "Pasta essencial do usuário, do sistema ou de uma biblioteca de jogos.";
+
+    if audit::is_windows_system_path(path) {
+        return Some(SYSTEM);
+    }
+    if is_dir && !audit::useful_direct(path) {
+        return Some(ROOT);
+    }
+    let lower = audit::clean_path_str(path).to_lowercase();
+    let parts: Vec<&str> = lower.split('\\').skip(1).collect();
+    let top = parts.first().copied().unwrap_or_default();
+    if top == "$recycle.bin" {
+        return Some("Já está na Lixeira. Esvazie a Lixeira pelo Windows para liberar o espaço.");
+    }
+    if top.starts_with('$')
+        || matches!(
+            top,
+            "windows"
+                | "windows.old"
+                | "system volume information"
+                | "recovery"
+                | "boot"
+                | "efi"
+                | "config.msi"
+                | "documents and settings"
+                | "msocache"
+                | "perflogs"
+                | "wpsystem"
+        )
+    {
+        return Some(SYSTEM);
+    }
+    if parts.contains(&"windowsapps") {
+        return Some(STORE);
+    }
+    let name = parts.last().copied().unwrap_or_default();
+    if !is_dir {
+        let boot_file = parts.len() == 1
+            && matches!(
+                name,
+                "pagefile.sys" | "hiberfil.sys" | "swapfile.sys" | "bootmgr" | "bootnxt" | "bootsect.bak"
+            );
+        // Registry hives of the user, kept next to personal files.
+        let hive = name.starts_with("ntuser.") || name.starts_with("usrclass.dat");
+        if boot_file || hive {
+            return Some(SYSTEM);
+        }
+    }
+    // Same folders as on the system drive, left on other drives by games or an older Windows.
+    let essential = match parts.len() {
+        1 => matches!(top, "program files" | "program files (x86)" | "programdata" | "users"),
+        2 => top == "users",
+        _ => false,
+    };
+    if is_dir && essential {
+        return Some(ROOT);
+    }
+    if lower.contains(r"\programdata\package cache") {
+        return Some(INSTALLERS);
+    }
+    if lower.ends_with(r"\appdata\local\packages") || lower.contains(r"\programdata\packages") {
+        return Some(STORE);
+    }
+    // Shortcuts and crash reports of removed programs are real leftovers inside these folders.
+    let leftovers = [r"\start menu\", r"\recent\", r"\wer\"].iter().any(|part| lower.contains(part));
+    let microsoft = [r"\appdata\local\", r"\appdata\roaming\", r"\appdata\locallow\"]
+        .iter()
+        .any(|base| {
+            lower.split_once(base).is_some_and(|(_, rest)| {
+                rest == "microsoft"
+                    || ["windows", "credentials", "protect", "crypto", "vault", "systemcertificates"]
+                        .iter()
+                        .any(|f| audit::inside(rest, &format!(r"microsoft\{f}")))
+            })
+        });
+    if !leftovers && (microsoft || lower.contains(r"\programdata\microsoft")) {
+        return Some(SYSTEM);
+    }
+    None
+}
+
+/// Folders an installed program is known to use: its own and, for Store apps, their data.
+fn installed_folders(app: &Program) -> Vec<String> {
+    let mut folders = audit::msix_package_family(&app.key)
+        .map(audit::msix_app_data_dirs)
+        .unwrap_or_default();
+    if !app.location.trim().is_empty() {
+        folders.push(app.location.clone());
+    }
+    folders
+}
+
 pub fn prepare_orphan(path: &Path, apps: &[Program]) -> Result<Plan, String> {
     if !path.is_absolute() || !path.is_dir() {
         return Err("A pasta selecionada não existe mais ou não é um diretório válido.".into());
     }
     let path_str = path.to_string_lossy();
-    if audit::is_windows_system_path(&path_str) {
-        return Err("Pastas do sistema Windows são bloqueadas.".into());
+    if let Some(reason) = protected_reason(&path_str, true) {
+        return Err(reason.into());
     }
-    if !audit::useful_direct(&path_str) {
-        return Err(
-            "Pasta crítica de usuário, sistema ou biblioteca de loja é protegida contra remoção."
-                .into(),
-        );
-    }
-    for app in apps
-        .iter()
-        .filter(|a| !a.stale && !a.location.trim().is_empty())
-    {
-        if audit::inside(&app.location, &path_str) || audit::inside(&path_str, &app.location) {
+    for app in apps.iter().filter(|a| !a.stale) {
+        if installed_folders(app)
+            .iter()
+            .any(|f| audit::inside(f, &path_str) || audit::inside(&path_str, f))
+        {
             return Err(format!(
                 "A pasta parece estar ligada ao programa instalado {}. Operação bloqueada.",
                 app.name
@@ -558,14 +650,16 @@ pub fn prepare_file(
         return Err("O arquivo não existe mais ou não é um arquivo válido.".into());
     }
     let path_str = path.to_string_lossy();
-    if audit::is_windows_system_path(&path_str) {
-        return Err("Arquivos do sistema Windows são bloqueados.".into());
+    if let Some(reason) = protected_reason(&path_str, false) {
+        return Err(reason.into());
     }
     if let Some(program) = owner {
         reject_if_installed(program, apps)?;
     }
-    if let Some(app) = apps.iter().find(|a| {
-        !a.stale && audit::useful_direct(&a.location) && audit::inside(&path_str, &a.location)
+    if let Some(app) = apps.iter().filter(|a| !a.stale).find(|a| {
+        installed_folders(a)
+            .iter()
+            .any(|f| audit::useful_direct(f) && audit::inside(&path_str, f))
     }) {
         return Err(format!(
             "O arquivo pertence à pasta do programa instalado {}. Operação bloqueada.",
@@ -983,5 +1077,84 @@ mod tests {
             assert!(keep.is_file());
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_folders_are_protected_wherever_they_come_from() {
+        let folders = [
+            r"C:\Windows",
+            r"C:\Windows\System32",
+            r"D:\Windows\WinSxS",
+            r"C:\Program Files",
+            r"C:\Program Files\WindowsApps",
+            r"C:\Program Files\WindowsApps\Example_1.0_x64__abc",
+            r"D:\WindowsApps",
+            r"D:\Program Files (x86)",
+            r"D:\Users",
+            r"D:\Users\ana",
+            r"D:\SteamLibrary\steamapps\common",
+            r"C:\$Recycle.Bin",
+            r"D:\$RECYCLE.BIN\S-1-5-21",
+            r"C:\System Volume Information",
+            r"C:\Recovery",
+            r"C:\ProgramData",
+            r"C:\ProgramData\Package Cache",
+            r"C:\ProgramData\Package Cache\{0000}",
+            r"C:\ProgramData\Microsoft",
+            r"C:\ProgramData\Microsoft\Windows",
+            r"C:\Users\ana\AppData\Local\Packages",
+            r"C:\Users\ana\AppData\Local\Microsoft",
+            r"C:\Users\ana\AppData\Roaming\Microsoft\Windows",
+            r"C:\Users\ana\AppData\Roaming\Microsoft\Credentials",
+            r"C:\Users\ana\AppData\Roaming\Microsoft\Protect\S-1-5-21",
+            r"c:\users\ana\appdata\local\MICROSOFT\Vault",
+        ];
+        for path in folders {
+            assert!(protected_reason(path, true).is_some(), "{path}");
+        }
+        let files = [
+            r"C:\Windows\explorer.exe",
+            r"C:\pagefile.sys",
+            r"C:\hiberfil.sys",
+            r"C:\swapfile.sys",
+            r"C:\Users\ana\NTUSER.DAT",
+            r"C:\Users\ana\ntuser.dat.LOG1",
+            r"C:\Users\ana\AppData\Local\Microsoft\Windows\UsrClass.dat",
+            r"C:\Users\ana\AppData\Roaming\Microsoft\Credentials\ABCDEF",
+            r"C:\ProgramData\Package Cache\{0000}\setup.msi",
+            r"C:\Program Files\WindowsApps\Example_1.0_x64__abc\app.exe",
+            r"C:\$Recycle.Bin\S-1-5-21\$R000.zip",
+        ];
+        for path in files {
+            assert!(protected_reason(path, false).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn leftovers_and_personal_items_are_not_protected() {
+        let folders = [
+            r"D:\SteamLibrary\steamapps\common\Example Game",
+            r"C:\Program Files\Example",
+            r"C:\ProgramData\Example",
+            r"C:\Users\ana\AppData\Local\Example",
+            r"C:\Users\ana\AppData\Local\Packages\Example_abc",
+            r"C:\Users\ana\Documents\Projeto",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Example",
+            r"C:\Users\ana\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Example",
+            r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive\AppCrash_example.exe",
+            r"D:\Windows Backup",
+        ];
+        for path in folders {
+            assert_eq!(protected_reason(path, true), None, "{path}");
+        }
+        let files = [
+            r"C:\Users\ana\Downloads\video.mp4",
+            r"D:\pagefile.sys.txt",
+            r"D:\copia\pagefile.sys",
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Example.lnk",
+        ];
+        for path in files {
+            assert_eq!(protected_reason(path, false), None, "{path}");
+        }
     }
 }

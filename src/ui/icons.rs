@@ -26,6 +26,12 @@ pub enum Icon {
     Undo,
     ExternalLink,
     Sort,
+    HardDrive,
+    ArrowUp,
+    ArrowLeft,
+    ChevronRight,
+    ChevronDown,
+    More,
 }
 
 /// Icon shown in the title bar and in the taskbar.
@@ -322,5 +328,26 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             poly(&[(0.23, 0.50), (0.77, 0.50)]);
             poly(&[(0.37, 0.77), (0.63, 0.77)]);
         }
+        Icon::HardDrive => {
+            frame(0.10, 0.54, 0.90, 0.88, 0.12);
+            poly(&[(0.12, 0.56), (0.24, 0.16), (0.76, 0.16), (0.88, 0.56)]);
+            dot(0.74, 0.71, width * 0.65);
+            poly(&[(0.24, 0.71), (0.48, 0.71)]);
+        }
+        Icon::More => {
+            for x in [0.18, 0.50, 0.82] {
+                dot(x, 0.50, width * 0.8);
+            }
+        }
+        Icon::ArrowUp => {
+            poly(&[(0.50, 0.86), (0.50, 0.16)]);
+            poly(&[(0.22, 0.44), (0.50, 0.16), (0.78, 0.44)]);
+        }
+        Icon::ArrowLeft => {
+            poly(&[(0.86, 0.50), (0.16, 0.50)]);
+            poly(&[(0.44, 0.22), (0.16, 0.50), (0.44, 0.78)]);
+        }
+        Icon::ChevronRight => poly(&[(0.32, 0.12), (0.70, 0.50), (0.32, 0.88)]),
+        Icon::ChevronDown => poly(&[(0.12, 0.32), (0.50, 0.70), (0.88, 0.32)]),
     }
 }

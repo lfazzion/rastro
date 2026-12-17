@@ -133,7 +133,7 @@ pub fn paint_left_center(ui: &egui::Ui, pos: Pos2, galley: Arc<Galley>) {
 }
 
 /// Outline for keyboard users, drawn on every custom widget that can receive focus.
-fn focus_ring(ui: &egui::Ui, response: &Response, rect: Rect, radius: u8) {
+pub fn focus_ring(ui: &egui::Ui, response: &Response, rect: Rect, radius: u8) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
@@ -153,7 +153,7 @@ fn clickable(enabled: bool) -> Sense {
 }
 
 /// Pointer cursor, focus ring and the name screen readers announce.
-fn finish_button(
+pub fn finish_button(
     ui: &egui::Ui,
     response: Response,
     rect: Rect,
@@ -284,6 +284,17 @@ pub fn secondary_button(
     button(ui, icon, label, enabled, colors, 32.0)
 }
 
+/// For places with little height, such as the status bar.
+pub fn small_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> Response {
+    let colors = ButtonColors {
+        idle: p.surface,
+        hover: p.surface_hover,
+        border: p.border,
+        text: p.text_primary,
+    };
+    button(ui, None, label, true, colors, 22.0)
+}
+
 pub fn danger_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -358,6 +369,24 @@ fn button(
     finish_button(ui, response, rect, 8, enabled, label)
 }
 
+/// One entry of a menu; the caller closes the menu when it is clicked.
+pub fn menu_item(ui: &mut egui::Ui, icon: Option<Icon>, label: &str, color: Color32, hover: Color32) -> bool {
+    let (rect, item) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+    if item.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), hover);
+    }
+    if let Some(icon) = icon {
+        let at = Rect::from_center_size(pos2(rect.left() + 15.0, rect.center().y), Vec2::splat(13.0));
+        paint_icon(ui.painter(), at, icon, color);
+    }
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font_body(13.0), color);
+    paint_left_center(ui, pos2(rect.left() + 30.0, rect.center().y), galley);
+    finish_button(ui, item, rect, 6, true, label).clicked()
+}
+
 /// Button that opens a menu to pick one of `items`.
 pub fn dropdown<T: PartialEq + Copy>(
     ui: &mut egui::Ui,
@@ -376,25 +405,8 @@ pub fn dropdown<T: PartialEq + Copy>(
         ui.set_width(170.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         for &(value, label) in items {
-            let active = value == *current;
-            let (rect, item) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-            if item.hovered() {
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(6), p.surface_hover);
-            }
-            if active {
-                let check = Rect::from_center_size(
-                    pos2(rect.left() + 15.0, rect.center().y),
-                    Vec2::splat(12.0),
-                );
-                paint_icon(ui.painter(), check, Icon::Check, p.accent);
-            }
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(label.to_owned(), font_body(13.0), p.text_primary);
-            paint_left_center(ui, pos2(rect.left() + 30.0, rect.center().y), galley);
-            if finish_button(ui, item, rect, 6, true, label).clicked() {
+            let icon = (value == *current).then_some(Icon::Check);
+            if menu_item(ui, icon, label, p.text_primary, p.surface_hover) {
                 *current = value;
             }
         }

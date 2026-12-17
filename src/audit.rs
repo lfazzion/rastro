@@ -34,6 +34,10 @@ pub struct Program {
     /// Size informed by the installer, often outdated. Not part of the saved analyses.
     #[serde(skip)]
     pub estimated_bytes: u64,
+    /// Measurable target used only for disk-size display when `location` must remain empty
+    /// (for example a single `.sdb` file or a Steam client root whose `steamapps` holds games).
+    #[serde(skip)]
+    pub size_target: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -324,28 +328,478 @@ pub fn is_stale_uninstall_entry(
     true
 }
 
+fn is_installer_cache_path(path: &str) -> bool {
+    let lower = lower_path(path);
+    lower.contains(r"\programdata\package cache")
+        || lower.contains(r"\windows\installer")
+        || lower.contains(r"\appdata\local\temp")
+        || lower.contains(r"\steam\steam\games\")
+        || lower.contains(r"\program files\windowsapps")
+}
+
+fn is_shared_msi_dir(path: &str) -> bool {
+    let lower = lower_path(path);
+    lower.contains(r"\common files\microsoft shared")
+        || lower.contains(r"\windows kits\")
+        || lower.ends_with(r"\windows kits")
+}
+
+fn extract_icon_path(display_icon: &str) -> Option<String> {
+    let trimmed = display_icon.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        after_quote.split('"').next().unwrap_or("").trim()
+    } else {
+        trimmed.split(',').next().unwrap_or("").trim()
+    };
+    let cleaned = clean_path_str(raw.trim_matches('"'));
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Extracts a single target file from Windows tool uninstall commands such as
+/// `C:\WINDOWS\system32\sdbinst.exe -u "C:\WINDOWS\AppPatch\CustomSDB\{...}.sdb"`.
+pub fn extract_single_file_uninstall_target(uninstall_string: &str) -> Option<String> {
+    let (exe, args) = parse_uninstall_command(uninstall_string)?;
+    let name = Path::new(&exe)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if name != "sdbinst.exe" {
+        return None;
+    }
+    let candidate = if let Some(start) = args.find('"')
+        && let Some(end) = args[start + 1..].find('"')
+    {
+        args[start + 1..start + 1 + end].trim()
+    } else {
+        args.split_whitespace()
+            .find(|tok| Path::new(tok).is_absolute())?
+    };
+    let cleaned = clean_path_str(candidate);
+    (Path::new(&cleaned).is_absolute() && !cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Infers a dedicated install folder from an executable/icon path when `InstallLocation` is empty.
+/// Skips system binaries and installer caches, and climbs one level out of auxiliary subdirectories
+/// (e.g. `uninstall`, `bin`, `Editor`) when the parent is still a valid app-specific directory.
+pub fn infer_folder_from_exe(exe_path: &str) -> Option<String> {
+    let cleaned = clean_path_str(exe_path);
+    let path = Path::new(&cleaned);
+    if !path.is_absolute() || is_windows_system_path(&cleaned) || is_installer_cache_path(&cleaned) {
+        return None;
+    }
+    let lower = cleaned.to_lowercase();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if matches!(
+        file_name.as_str(),
+        "msiexec.exe"
+            | "rundll32.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "regsvr32.exe"
+            | "control.exe"
+            | "explorer.exe"
+            | "wscript.exe"
+            | "cscript.exe"
+            | "sdbinst.exe"
+    ) || lower.ends_with(r"\steam\steam.exe")
+    {
+        return None;
+    }
+    let mut dir = path.parent()?;
+    if let Some(sub) = dir.file_name().and_then(|n| n.to_str())
+        && matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "uninstall"
+                | "uninst"
+                | "uninstaller"
+                | "bin"
+                | "bin64"
+                | "bin32"
+                | "editor"
+                | "qt_dependencies"
+        )
+        && let Some(parent) = dir.parent()
+        && useful_direct(&parent.to_string_lossy())
+    {
+        dir = parent;
+    }
+    let dir_str = clean_path_str(&dir.to_string_lossy());
+    useful_direct(&dir_str).then_some(dir_str)
+}
+
+fn resolve_program_location(location: &str, display_icon: &str, uninstall_string: &str) -> String {
+    let cleaned = clean_path_str(location);
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    if let Some(icon) = extract_icon_path(display_icon)
+        && let Some(dir) = infer_folder_from_exe(&icon)
+        && Path::new(&dir).is_dir()
+    {
+        return dir;
+    }
+    if let Some((exe, _)) = parse_uninstall_command(uninstall_string)
+        && let Some(dir) = infer_folder_from_exe(&exe)
+        && Path::new(&dir).is_dir()
+    {
+        return dir;
+    }
+    String::new()
+}
+
+/// Converts a standard `{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}` GUID into the 32-character
+/// uppercase compressed identifier used under Windows Installer's `UserData\...\Components`.
+pub fn compress_msi_guid(guid: &str) -> Option<String> {
+    let inner = guid.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let parts: Vec<&str> = inner.split('-').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let expected = [8, 4, 4, 4, 12];
+    for (part, &len) in parts.iter().zip(&expected) {
+        if part.len() != len || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(32);
+    for &part in &parts[..3] {
+        for c in part.chars().rev() {
+            out.push(c.to_ascii_uppercase());
+        }
+    }
+    for &part in &parts[3..] {
+        for &[a, b] in part.as_bytes().as_chunks::<2>().0 {
+            out.push((b as char).to_ascii_uppercase());
+            out.push((a as char).to_ascii_uppercase());
+        }
+    }
+    Some(out)
+}
+
+fn extract_msi_compressed_guid(key: &str, uninstall_string: &str) -> Option<String> {
+    if let Some(id) = compress_msi_guid(key) {
+        return Some(id);
+    }
+    let lower = uninstall_string.to_ascii_lowercase();
+    if !lower.contains("msiexec") {
+        return None;
+    }
+    let start = uninstall_string.find('{')?;
+    let end = uninstall_string[start..].find('}')?;
+    compress_msi_guid(&uninstall_string[start..=start + end])
+}
+
+fn deepest_common_dir(paths: &[PathBuf]) -> Option<PathBuf> {
+    let first = paths.first()?;
+    let mut common: Vec<_> = first.components().collect();
+    for path in &paths[1..] {
+        let comps: Vec<_> = path.components().collect();
+        let shared = common
+            .iter()
+            .zip(&comps)
+            .take_while(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+            .count();
+        common.truncate(shared);
+        if common.is_empty() {
+            return None;
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in common {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
+}
+
+fn climb_msi_subdir(dir: &Path) -> PathBuf {
+    if let Some(sub) = dir.file_name().and_then(|n| n.to_str())
+        && matches!(
+            sub.to_ascii_lowercase().as_str(),
+            "x64" | "x86" | "win64" | "win32" | "bin" | "bin64" | "bin32" | "drivers" | "service"
+        )
+        && let Some(parent) = dir.parent()
+        && useful_direct(&parent.to_string_lossy())
+        && parent.is_dir()
+    {
+        return parent.to_path_buf();
+    }
+    dir.to_path_buf()
+}
+
+fn choose_msi_install_dir(dirs: &[PathBuf]) -> Option<String> {
+    if dirs.is_empty() {
+        return None;
+    }
+    // Group by the shallowest `useful_direct` ancestor (e.g. `C:\Program Files\Tailscale` vs
+    // `C:\ProgramData\Tailscale`) so auxiliary ProgramData files do not collapse the common root to `C:\`.
+    let mut buckets: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for dir in dirs {
+        let mut anchor = dir.as_path();
+        while let Some(parent) = anchor.parent() {
+            if useful_direct(&parent.to_string_lossy()) {
+                anchor = parent;
+            } else {
+                break;
+            }
+        }
+        let key = lower_path(&anchor.to_string_lossy());
+        buckets.entry(key).or_default().push(dir.clone());
+    }
+    let mut best: Option<(u8, usize, String)> = None;
+    for (anchor_key, group) in buckets {
+        let Some(common) = deepest_common_dir(&group) else {
+            continue;
+        };
+        let climbed = climb_msi_subdir(&common);
+        let cleaned = clean_path_str(&climbed.to_string_lossy());
+        if !useful_direct(&cleaned) || !Path::new(&cleaned).is_dir() {
+            continue;
+        }
+        // Prefer Program Files / Programs install roots over ProgramData or AppData caches.
+        let tier = if anchor_key.contains(r"\program files") || anchor_key.contains(r"\programs\") {
+            2
+        } else if !anchor_key.contains(r"\programdata\") && !anchor_key.contains(r"\appdata\") {
+            1
+        } else {
+            0
+        };
+        let score = (tier, group.len());
+        if best
+            .as_ref()
+            .is_none_or(|(bt, bc, _)| score > (*bt, *bc))
+        {
+            best = Some((tier, group.len(), cleaned));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
+/// Discovered `(location, drive)` for MSI products that leave `InstallLocation` empty.
+/// Results are cached in memory per compressed product GUID so refreshes are instant.
+#[derive(Clone, Debug)]
+pub struct MsiEnrichment {
+    pub key: String,
+    pub location: String,
+    pub drive: String,
+}
+
+static MSI_CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+
+/// Uses Windows Installer's readable `UserData\...\Components` index to recover missing drives
+/// and real install directories for MSI products. Intended to run on a background-priority thread.
+pub fn resolve_msi_enrichments(
+    apps: &[Program],
+    force_refresh: bool,
+    cancel: &AtomicBool,
+) -> Vec<MsiEnrichment> {
+    let cache = MSI_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if force_refresh {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    let mut out = Vec::new();
+    let mut uncached: HashMap<String, Vec<usize>> = HashMap::new();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, app) in apps.iter().enumerate() {
+            if app.stale || (!app.location.is_empty() && !app.drive.is_empty()) {
+                continue;
+            }
+            if is_installer_cache_path(&app.uninstall_string) {
+                continue;
+            }
+            let Some(compressed) = extract_msi_compressed_guid(&app.key, &app.uninstall_string)
+            else {
+                continue;
+            };
+            if let Some((cached_loc, cached_drv)) = guard.get(&compressed) {
+                let loc = if app.location.is_empty()
+                    && !cached_loc.is_empty()
+                    && Path::new(cached_loc).is_dir()
+                {
+                    cached_loc.clone()
+                } else {
+                    String::new()
+                };
+                let drv = if app.drive.is_empty() {
+                    cached_drv.clone()
+                } else {
+                    String::new()
+                };
+                if !loc.is_empty() || !drv.is_empty() {
+                    out.push(MsiEnrichment {
+                        key: app.key.clone(),
+                        location: loc,
+                        drive: drv,
+                    });
+                }
+            } else {
+                uncached.entry(compressed).or_default().push(idx);
+            }
+        }
+    }
+    if uncached.is_empty() || cancel.load(Ordering::Relaxed) {
+        return out;
+    }
+
+    let mut drives: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut dirs: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut win_counts: HashMap<String, usize> = HashMap::new();
+
+    if let Ok(user_data) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData",
+        KEY_READ | KEY_WOW64_64KEY,
+    ) {
+        for sid in user_data.enum_keys().flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return out;
+            }
+            let Ok(components) = user_data.open_subkey_with_flags(
+                format!(r"{sid}\Components"),
+                KEY_READ | KEY_WOW64_64KEY,
+            ) else {
+                continue;
+            };
+            for comp_name in components.enum_keys().flatten() {
+                if cancel.load(Ordering::Relaxed) {
+                    return out;
+                }
+                let Ok(comp_key) =
+                    components.open_subkey_with_flags(&comp_name, KEY_READ | KEY_WOW64_64KEY)
+                else {
+                    continue;
+                };
+                for (val_name, val) in comp_key.enum_values().flatten() {
+                    if val_name.len() != 32 {
+                        continue;
+                    }
+                    let upper = val_name.to_ascii_uppercase();
+                    if !uncached.contains_key(&upper) {
+                        continue;
+                    }
+                    if !matches!(val.vtype, REG_SZ | REG_EXPAND_SZ) {
+                        continue;
+                    }
+                    let Some(raw) = decode_reg_utf16_segments(&val.bytes, false).into_iter().next()
+                    else {
+                        continue;
+                    };
+                    let b = raw.as_bytes();
+                    // Skip MSI registry keypaths (`00:\`, `01:\`, `02:\`, `20:\`, `22:\`).
+                    if b.len() < 4 || !b[0].is_ascii_alphabetic() || b[1] != b':' || b[2] != b'\\' {
+                        continue;
+                    }
+                    // MSI prefixes non-keypath file entries with `?` after `:\` (e.g. `C:\?WINDOWS\...`).
+                    let cleaned_raw = if b[3] == b'?' {
+                        format!("{}{}", &raw[..3], &raw[4..])
+                    } else {
+                        raw
+                    };
+                    let cleaned = clean_path_str(&cleaned_raw);
+                    let path = Path::new(&cleaned);
+                    let Some(drv) = drive_label(path) else {
+                        continue;
+                    };
+                    *drives
+                        .entry(upper.clone())
+                        .or_default()
+                        .entry(drv)
+                        .or_insert(0) += 1;
+                    if is_windows_system_path(&cleaned) {
+                        *win_counts.entry(upper).or_insert(0) += 1;
+                    } else if !is_installer_cache_path(&cleaned) && !is_shared_msi_dir(&cleaned) {
+                        let dir = if cleaned_raw.ends_with('\\') && path.is_dir() {
+                            Some(path.to_path_buf())
+                        } else {
+                            path.parent().map(Path::to_path_buf)
+                        };
+                        if let Some(d) =
+                            dir.filter(|d| useful_direct(&d.to_string_lossy()) && d.is_dir())
+                        {
+                            dirs.entry(upper).or_default().push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return out;
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    for (compressed, indices) in uncached {
+        let win_files = win_counts.get(&compressed).copied().unwrap_or(0);
+        let cands = dirs.get(&compressed);
+        let app_files = cands.map_or(0, Vec::len);
+        // Redistributables whose bulk lives in `C:\Windows\System32` should keep `EstimatedSize`
+        // rather than measuring a tiny auxiliary folder outside Windows.
+        let resolved_loc = if app_files > 0 && app_files >= win_files {
+            cands
+                .and_then(|list| choose_msi_install_dir(list))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let resolved_drv = if !resolved_loc.is_empty() {
+            drive_label(Path::new(&resolved_loc)).unwrap_or_default()
+        } else {
+            drives
+                .get(&compressed)
+                .and_then(|counts| counts.iter().max_by_key(|(_, c)| *c))
+                .map(|(d, _)| d.clone())
+                .unwrap_or_default()
+        };
+        guard.insert(compressed, (resolved_loc.clone(), resolved_drv.clone()));
+        for idx in indices {
+            let app = &apps[idx];
+            let loc = if app.location.is_empty() {
+                resolved_loc.clone()
+            } else {
+                String::new()
+            };
+            let drv = if app.drive.is_empty() {
+                resolved_drv.clone()
+            } else {
+                String::new()
+            };
+            if !loc.is_empty() || !drv.is_empty() {
+                out.push(MsiEnrichment {
+                    key: app.key.clone(),
+                    location: loc,
+                    drive: drv,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Resolves the installation drive (`"C:"`, `"D:"`, etc.) from `InstallLocation`,
-/// falling back to `DisplayIcon` and `UninstallString` (ignoring Windows system binaries
-/// and Steam's shared icon cache so every drive badge reflects the real install volume).
+/// falling back to `DisplayIcon`, `UninstallString`, and known single-file uninstall targets
+/// (ignoring Windows system binaries and Steam's shared icon cache so every drive badge
+/// reflects the real install volume).
 pub fn resolve_program_drive(location: &str, display_icon: &str, uninstall_string: &str) -> String {
     if !location.trim().is_empty()
         && let Some(d) = drive_label(Path::new(location))
     {
         return d;
     }
-    let icon_clean = display_icon
-        .trim()
-        .trim_matches('"')
-        .split(',')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches('"');
-    if !icon_clean.is_empty() {
+    if let Some(icon_clean) = extract_icon_path(display_icon) {
         let lower = icon_clean.to_lowercase();
-        if !is_windows_system_path(icon_clean)
+        if !is_windows_system_path(&icon_clean)
             && !lower.contains(r"\steam\steam\games\")
-            && let Some(d) = drive_label(Path::new(icon_clean))
+            && let Some(d) = drive_label(Path::new(&icon_clean))
         {
             return d;
         }
@@ -368,10 +822,66 @@ pub fn resolve_program_drive(location: &str, display_icon: &str, uninstall_strin
             return d;
         }
     }
+    if let Some(target_file) = extract_single_file_uninstall_target(uninstall_string)
+        && let Some(d) = drive_label(Path::new(&target_file))
+    {
+        return d;
+    }
+    String::new()
+}
+
+fn is_steam_client_root(dir: &str, steam_roots: &[PathBuf]) -> bool {
+    let lower = lower_path(dir);
+    steam_roots
+        .iter()
+        .any(|root| lower_path(&root.to_string_lossy()) == lower)
+}
+
+fn resolve_size_target(
+    location: &str,
+    display_icon: &str,
+    uninstall_string: &str,
+    steam_roots: &[PathBuf],
+) -> String {
+    if !location.is_empty() {
+        return String::new();
+    }
+    if let Some(target_file) = extract_single_file_uninstall_target(uninstall_string)
+        && Path::new(&target_file).is_file()
+    {
+        return target_file;
+    }
+    // The Steam client lives inside a protected Steam library root (`useful_direct == false` so
+    // cleanup never deletes the whole library). Expose it only as a size target.
+    for candidate in [
+        extract_icon_path(display_icon),
+        parse_uninstall_command(uninstall_string).map(|(exe, _)| exe),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let cleaned = clean_path_str(&candidate);
+        let path = Path::new(&cleaned);
+        let is_steam_exe = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("steam.exe"));
+        if !is_steam_exe
+            && let Some(parent) = path.parent()
+            && parent.is_dir()
+        {
+            let parent_str = clean_path_str(&parent.to_string_lossy());
+            if is_steam_client_root(&parent_str, steam_roots) {
+                return parent_str;
+            }
+        }
+    }
     String::new()
 }
 
 pub fn installed() -> Vec<Program> {
+    let mut inferred = Vec::new();
+    let steam_installs = steam_install_roots();
     let steam_libs = steam_library_roots();
     let has_steam_libs = !steam_libs.is_empty();
     let steam_manifests = installed_steam_app_ids();
@@ -396,10 +906,10 @@ pub fn installed() -> Vec<Program> {
             if display.trim().is_empty() {
                 continue;
             }
-            let location = key
+            let raw_location = key
                 .get_value::<String, _>("InstallLocation")
                 .unwrap_or_default();
-            let location = expand_env(location.trim().trim_matches('"'));
+            let raw_location = expand_env(raw_location.trim().trim_matches('"'));
             let uninstall_string = key
                 .get_value::<String, _>("UninstallString")
                 .unwrap_or_default();
@@ -408,7 +918,6 @@ pub fn installed() -> Vec<Program> {
                 .get_value::<String, _>("DisplayIcon")
                 .unwrap_or_default();
             let display_icon = expand_env(&display_icon);
-            let drive = resolve_program_drive(&location, &display_icon, &uninstall_string);
             let system_component = key
                 .get_value::<u32, _>("SystemComponent")
                 .is_ok_and(|v| v != 0)
@@ -416,11 +925,26 @@ pub fn installed() -> Vec<Program> {
             let stale = !system_component
                 && is_stale_uninstall_entry(
                     &name,
-                    &location,
+                    &raw_location,
                     &uninstall_string,
                     &steam_manifests,
                     has_steam_libs,
                 );
+            let raw_location_empty = clean_path_str(&raw_location).is_empty();
+            let location = if stale {
+                raw_location
+            } else {
+                resolve_program_location(&raw_location, &display_icon, &uninstall_string)
+            };
+            let size_target = if stale {
+                String::new()
+            } else {
+                resolve_size_target(&location, &display_icon, &uninstall_string, &steam_installs)
+            };
+            if !stale && raw_location_empty && !location.is_empty() {
+                inferred.push(apps.len());
+            }
+            let drive = resolve_program_drive(&location, &display_icon, &uninstall_string);
             apps.push(Program {
                 name: display.trim().to_owned(),
                 publisher: key
@@ -443,13 +967,790 @@ pub fn installed() -> Vec<Program> {
                 estimated_bytes: key
                     .get_value::<u32, _>("EstimatedSize")
                     .map_or(0, |kib| u64::from(kib) * 1024),
+                size_target,
             });
         }
     }
+    discard_shared_inferred_folders(&mut apps, &inferred);
+    apps.extend(collect_epic_programs(&apps));
+    apps.extend(collect_msix_programs(&apps));
+    apps.extend(collect_local_programs(&apps));
     // HKCU shows up in both registry views: identical entries must be adjacent for `dedup_by`.
     apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.key.clone(), a.location.clone()));
     apps.dedup_by(|a, b| a.name == b.name && a.key == b.key && a.location == b.location);
     apps
+}
+
+/// A folder guessed from an icon or uninstaller may belong to somebody else: a launcher that removes
+/// several games, or a browser that removes its web apps. Keeping it would list the files and the
+/// size of another program, so the guess is dropped when a declared folder is the same or inside it,
+/// and when several programs reach the same guess, except for the one the folder is named after.
+fn discard_shared_inferred_folders(apps: &mut [Program], inferred: &[usize]) {
+    let folders: Vec<String> = apps.iter().map(|a| lower_path(&a.location)).collect();
+    let guessed: HashSet<usize> = inferred.iter().copied().collect();
+    for &idx in inferred {
+        let folder = &folders[idx];
+        let folder_name = normalized(folder.rsplit('\\').next().unwrap_or(""));
+        let name = normalized(&apps[idx].name);
+        let own = folder_name.len() >= 3 && (name.contains(&folder_name) || folder_name.contains(&name));
+        let shared = apps.iter().enumerate().any(|(other, app)| {
+            other != idx
+                && !app.stale
+                && !app.system_component
+                && !folders[other].is_empty()
+                && app.name != apps[idx].name
+                && if guessed.contains(&other) {
+                    !own && folders[other] == *folder
+                } else {
+                    inside(&folders[other], folder)
+                }
+        });
+        if shared {
+            apps[idx].location.clear();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EpicInstall {
+    id: String,
+    name: String,
+    dir: String,
+    version: String,
+}
+
+fn clean_epic_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((_, after_release)) = trimmed.split_once("+Release-") {
+        let core = after_release
+            .split("-CL-")
+            .next()
+            .unwrap_or(after_release)
+            .split("-Windows")
+            .next()
+            .unwrap_or(after_release)
+            .trim();
+        if !core.is_empty() {
+            return core.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn parse_epic_v2_jsonl(text: &str) -> Vec<EpicInstall> {
+    let mut latest: HashMap<String, EpicInstall> = HashMap::new();
+    for line in text.lines() {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(install_id) = val.get("installationId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let removed = val.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false)
+            || val.get("removed").and_then(|v| v.as_bool()).unwrap_or(false)
+            || val
+                .get("uninstalled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        if removed {
+            latest.remove(install_id);
+            continue;
+        }
+        let Some(dir_raw) = val.get("dir").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let dir = clean_path_str(dir_raw);
+        if dir.is_empty() {
+            continue;
+        }
+        let artifact = val
+            .get("artifactId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let folder_name = Path::new(&dir)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .trim();
+        let folder_generic = matches!(
+            folder_name.to_ascii_lowercase().as_str(),
+            "" | "game" | "app" | "bin" | "content"
+        );
+        let name = if !folder_generic {
+            folder_name.to_owned()
+        } else if !artifact.is_empty() {
+            artifact.to_owned()
+        } else {
+            continue;
+        };
+        let version = val
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(clean_epic_version)
+            .unwrap_or_default();
+        let id = if !artifact.is_empty() {
+            artifact.to_owned()
+        } else {
+            install_id.to_owned()
+        };
+        latest.insert(
+            install_id.to_owned(),
+            EpicInstall {
+                id,
+                name,
+                dir,
+                version,
+            },
+        );
+    }
+    latest.into_values().collect()
+}
+
+/// Discovers installed Epic Games Launcher v1 (`Manifests\*.item`) and v2 (`installations.jsonl`)
+/// titles, which Epic does not register in the Windows `Uninstall` Registry key.
+fn collect_epic_programs(existing: &[Program]) -> Vec<Program> {
+    let mut seen_locs: HashSet<String> = existing
+        .iter()
+        .filter(|p| !p.stale && !p.location.is_empty())
+        .map(|p| lower_path(&p.location))
+        .collect();
+    let mut found = Vec::new();
+    let mut push_epic = |id: String, name: String, dir: String, version: String| {
+        let loc_key = lower_path(&dir);
+        if loc_key.is_empty()
+            || !Path::new(&dir).is_dir()
+            || !useful_direct(&dir)
+            || !seen_locs.insert(loc_key)
+        {
+            return;
+        }
+        let drive = drive_label(Path::new(&dir)).unwrap_or_default();
+        found.push(Program {
+            name,
+            publisher: "Epic Games".into(),
+            version,
+            location: dir,
+            key: format!("Epic App {id}"),
+            registry_path: String::new(),
+            uninstall_string: "com.epicgames.launcher://library".into(),
+            drive,
+            system_component: false,
+            stale: false,
+            estimated_bytes: 0,
+            size_target: String::new(),
+        });
+    };
+
+    // 1. Legacy Epic Games Launcher v1 manifests
+    if let Some(pd) = env::var_os("ProgramData") {
+        let manifests = PathBuf::from(pd)
+            .join("Epic")
+            .join("EpicGamesLauncher")
+            .join("Data")
+            .join("Manifests");
+        if let Ok(entries) = fs::read_dir(&manifests) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("item"))
+                {
+                    continue;
+                }
+                let Ok(data) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(val) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                    continue;
+                };
+                if val
+                    .get("bIsIncompleteInstall")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let app_name = val
+                    .get("AppName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let main_app = val
+                    .get("MainGameAppName")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(app_name)
+                    .trim();
+                // Skip DLC / add-on manifests that belong to a separate main game.
+                if !main_app.is_empty() && !app_name.is_empty() && main_app != app_name {
+                    continue;
+                }
+                let Some(loc_raw) = val.get("InstallLocation").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let loc = clean_path_str(loc_raw);
+                let name = val
+                    .get("DisplayName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(app_name);
+                if name.is_empty() {
+                    continue;
+                }
+                let version = val
+                    .get("AppVersionString")
+                    .and_then(|v| v.as_str())
+                    .map(clean_epic_version)
+                    .unwrap_or_default();
+                let id = if !app_name.is_empty() {
+                    app_name.to_owned()
+                } else {
+                    name.to_owned()
+                };
+                push_epic(id, name.to_owned(), loc, version);
+            }
+        }
+    }
+
+    // 2. Epic Games Launcher v2 (`%LOCALAPPDATA%\com.epicgames.eglv2\installations.jsonl`)
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let jsonl = PathBuf::from(local)
+            .join("com.epicgames.eglv2")
+            .join("installations.jsonl");
+        if let Ok(text) = fs::read_to_string(&jsonl) {
+            for item in parse_epic_v2_jsonl(&text) {
+                push_epic(item.id, item.name, item.dir, item.version);
+            }
+        }
+    }
+
+    found
+}
+
+/// Extracts the PackageFamilyName from an MSIX program key (`"MSIX:<FamilyName>"`).
+pub fn msix_package_family(key: &str) -> Option<&str> {
+    key.strip_prefix("MSIX:").filter(|s| !s.is_empty())
+}
+
+pub fn msix_app_data_dirs(family: &str) -> Vec<String> {
+    let mut dirs = Vec::new();
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let pkg_dir = PathBuf::from(local).join("Packages").join(family);
+        if pkg_dir.is_dir() {
+            dirs.push(clean_path_str(&pkg_dir.to_string_lossy()));
+        }
+    }
+    dirs
+}
+
+/// Resolves Windows indirect resource strings (`@{PkgFullName?ms-resource:...}` or `ms-resource:...`)
+/// using native `SHLoadIndirectString` without spawning PowerShell or requiring admin rights.
+fn resolve_indirect_string(full_name: &str, raw: &str) -> Option<String> {
+    use windows::{Win32::UI::Shell::SHLoadIndirectString, core::PCWSTR};
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.starts_with("@{") && !trimmed.starts_with("ms-resource:") {
+        return Some(trimmed.to_owned());
+    }
+    let query = if trimmed.starts_with("@{") {
+        trimmed.to_owned()
+    } else if !full_name.is_empty() {
+        format!("@{{{full_name}?{trimmed}}}")
+    } else {
+        return None;
+    };
+    let wide: Vec<u16> = query.encode_utf16().chain(Some(0)).collect();
+    let mut out = [0u16; 512];
+    unsafe {
+        if SHLoadIndirectString(PCWSTR(wide.as_ptr()), &mut out, None).is_err() {
+            return None;
+        }
+    }
+    let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    let resolved = String::from_utf16_lossy(&out[..len]).trim().to_owned();
+    if resolved.is_empty() || resolved.starts_with("@{") || resolved.starts_with("ms-resource:") {
+        None
+    } else {
+        Some(resolved)
+    }
+}
+
+/// Classifies Microsoft Store / MSIX infrastructure, codecs, extensions, language packs, and
+/// Windows shell components so they stay under "Componentes" rather than cluttering user apps.
+fn is_msix_system_component(pkg_name: &str, display_name: &str) -> bool {
+    let p = pkg_name.to_ascii_lowercase();
+    let d = display_name.to_ascii_lowercase();
+    if p.starts_with("microsoftwindows.")
+        || p.starts_with("windows.")
+        || p.contains("primaryruntime")
+        || p.contains("platformruntime")
+        || p.contains("languageexperiencepack")
+        || p.contains(".handwriting.")
+        || p.contains("vclibs")
+        || p.contains("ui.xaml")
+        || p.ends_with("-rsxcm")
+        || p.contains("contextmenu")
+        || d.contains("msix helper")
+        || d.ends_with(" runtime")
+    {
+        return true;
+    }
+    if p.starts_with("microsoft.") {
+        if p.ends_with("extension")
+            || p.ends_with("extensions")
+            || p.contains("speech")
+            || p.contains("brokerplugin")
+            || p.contains("webviewhost")
+            || p.contains("devtoolsclient")
+        {
+            return true;
+        }
+        return matches!(
+            p.as_str(),
+            "microsoft.desktopappinstaller"
+                | "microsoft.sechealthui"
+                | "microsoft.storepurchaseapp"
+                | "microsoft.windowsstore"
+                | "microsoft.startexperiencesapp"
+                | "microsoft.gamingservices"
+                | "microsoft.xboxidentityprovider"
+                | "microsoft.xboxgamecallableui"
+                | "microsoft.applicationcompatibilityenhancements"
+                | "microsoft.winget.source"
+                | "microsoft.services.store.engagement"
+                | "microsoft.asynctextservice"
+                | "microsoft.bioenrollment"
+                | "microsoft.creddialoghost"
+                | "microsoft.ecapp"
+                | "microsoft.lockapp"
+                | "microsoft.accountscontrol"
+                | "microsoft.cloudexperiencehost"
+                | "microsoft.contentdeliverymanager"
+                | "microsoft.parentalcontrols"
+                | "microsoft.peopleexperiencehost"
+                | "microsoft.edge.gameassist"
+        );
+    }
+    false
+}
+
+/// Checks whether an MSIX package duplicates an already-discovered Win32 Registry program
+/// (for example `LocalSend MSIX Helper` alongside Win32 `LocalSend`, or `Microsoft.MicrosoftEdge.Stable`).
+fn is_duplicate_msix(
+    pkg_name: &str,
+    display_name: &str,
+    install_path: &str,
+    existing_locs: &HashSet<String>,
+    existing_names: &HashSet<String>,
+) -> bool {
+    let loc_key = lower_path(install_path);
+    if !loc_key.is_empty() && existing_locs.contains(&loc_key) {
+        return true;
+    }
+    let norm_disp = normalized(display_name);
+    if !norm_disp.is_empty() && existing_names.contains(&norm_disp) {
+        return true;
+    }
+    let lower_disp = display_name.to_ascii_lowercase();
+    for suffix in [
+        " msix helper",
+        " shell extension",
+        " context menu",
+        " helper",
+    ] {
+        if let Some(prefix) = lower_disp.strip_suffix(suffix) {
+            let norm_prefix = normalized(prefix);
+            if norm_prefix.len() >= 4 && existing_names.contains(&norm_prefix) {
+                return true;
+            }
+        }
+    }
+    if lower_disp.contains("helper") || lower_disp.contains("extension") {
+        let first_seg = normalized(pkg_name.split('.').next().unwrap_or(""));
+        if first_seg.len() >= 5 && existing_names.contains(&first_seg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn msix_registry_root_folder(full_name: &str) -> Option<String> {
+    if full_name.is_empty() {
+        return None;
+    }
+    let path = format!(
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\{full_name}"
+    );
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(&path, KEY_READ)
+        .ok()?
+        .get_value::<String, _>("PackageRootFolder")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn clean_msix_fallback_name(pkg_name: &str) -> String {
+    let raw = pkg_name
+        .split('.')
+        .next_back()
+        .filter(|s| s.len() >= 3 && !s.eq_ignore_ascii_case("app"))
+        .unwrap_or_else(|| pkg_name.split('.').next().unwrap_or(pkg_name));
+    raw.trim().to_owned()
+}
+
+/// Discovers Microsoft Store / MSIX packages installed for the current user via native WinRT
+/// `PackageManager::FindPackagesForUser` without admin rights or PowerShell.
+fn collect_msix_programs(existing: &[Program]) -> Vec<Program> {
+    use windows::{
+        ApplicationModel::PackageSignatureKind,
+        Management::Deployment::PackageManager,
+        core::HSTRING,
+    };
+
+    let _com = ComApartment::enter();
+    let Ok(pm) = PackageManager::new() else {
+        return Vec::new();
+    };
+    let Ok(packages) = pm.FindPackagesByUserSecurityId(&HSTRING::new()) else {
+        return Vec::new();
+    };
+
+    let mut existing_locs: HashSet<String> = HashSet::new();
+    let mut existing_names: HashSet<String> = HashSet::new();
+    for p in existing.iter().filter(|p| !p.stale) {
+        if !p.location.is_empty() {
+            existing_locs.insert(lower_path(&p.location));
+        }
+        if !p.size_target.is_empty() {
+            existing_locs.insert(lower_path(&p.size_target));
+        }
+        let n = normalized(&p.name);
+        if !n.is_empty() {
+            existing_names.insert(n);
+        }
+        let b = base_name(p);
+        if !b.is_empty() {
+            existing_names.insert(b);
+        }
+    }
+
+    // Keyed by lowercase PackageFamilyName so side-by-side versions collapse to one entry.
+    type PackageVersionTuple = (u16, u16, u16, u16);
+    let mut by_family: HashMap<String, (PackageVersionTuple, Program)> = HashMap::new();
+    for package in packages {
+        if package.IsFramework().unwrap_or(false)
+            || package.IsResourcePackage().unwrap_or(false)
+            || package.IsOptional().unwrap_or(false)
+            || package
+                .SignatureKind()
+                .is_ok_and(|k| k == PackageSignatureKind::System)
+        {
+            continue;
+        }
+        let Ok(id) = package.Id() else {
+            continue;
+        };
+        let pkg_name = id.Name().ok().map(|s| s.to_string()).unwrap_or_default();
+        let family_name = id
+            .FamilyName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let full_name = id
+            .FullName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if pkg_name.is_empty() || family_name.is_empty() {
+            continue;
+        }
+        let raw_install = package
+            .InstalledPath()
+            .ok()
+            .map(|s| s.to_string())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| msix_registry_root_folder(&full_name))
+            .unwrap_or_default();
+        let install_path = clean_path_str(&raw_install);
+        if install_path.is_empty()
+            || is_windows_system_path(&install_path)
+            || !Path::new(&install_path).is_dir()
+        {
+            continue;
+        }
+
+        let raw_display = package
+            .DisplayName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let display_name = resolve_indirect_string(&full_name, &raw_display)
+            .unwrap_or_else(|| clean_msix_fallback_name(&pkg_name));
+        if display_name.is_empty() {
+            continue;
+        }
+        if is_duplicate_msix(
+            &pkg_name,
+            &display_name,
+            &install_path,
+            &existing_locs,
+            &existing_names,
+        ) {
+            continue;
+        }
+
+        let raw_publisher = package
+            .PublisherDisplayName()
+            .ok()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let publisher = resolve_indirect_string(&full_name, &raw_publisher).unwrap_or_default();
+
+        let (ver_tuple, version) = package
+            .Id()
+            .and_then(|i| i.Version())
+            .map(|v| {
+                (
+                    (v.Major, v.Minor, v.Build, v.Revision),
+                    format!("{}.{}.{}.{}", v.Major, v.Minor, v.Build, v.Revision),
+                )
+            })
+            .unwrap_or(((0, 0, 0, 0), String::new()));
+
+        let drive = drive_label(Path::new(&install_path)).unwrap_or_default();
+        // Packages inside `C:\Program Files\WindowsApps` are owned by TrustedInstaller, so keep
+        // `location` empty (never target them for direct Recycle Bin cleanup) and expose the path
+        // only as `size_target` for accurate disk-size measurement. External installs (e.g.
+        // `D:\XboxGames\<Game>`) can use `location` normally when `useful_direct` permits.
+        let (location, size_target) =
+            if !is_installer_cache_path(&install_path) && useful_direct(&install_path) {
+                (install_path, String::new())
+            } else {
+                (String::new(), install_path)
+            };
+
+        let system_component = is_msix_system_component(&pkg_name, &display_name);
+        let program = Program {
+            name: display_name,
+            publisher,
+            version,
+            location,
+            key: format!("MSIX:{family_name}"),
+            registry_path: String::new(),
+            uninstall_string: String::new(),
+            drive,
+            system_component,
+            stale: false,
+            estimated_bytes: 0,
+            size_target,
+        };
+
+        let fam_key = family_name.to_ascii_lowercase();
+        let replace = by_family
+            .get(&fam_key)
+            .is_none_or(|(prev_ver, _)| ver_tuple > *prev_ver);
+        if replace {
+            by_family.insert(fam_key, (ver_tuple, program));
+        }
+    }
+
+    by_family.into_values().map(|(_, p)| p).collect()
+}
+
+/// Derives a friendly program name from an uninstaller executable inside `%LOCALAPPDATA%\Programs`
+/// (e.g. `Uninstall Twinkle Tray.exe` -> `"Twinkle Tray"`), falling back to a sibling `.exe` or
+/// humanized folder name.
+fn infer_local_program_name(
+    folder_name: &str,
+    uninstaller_name: &str,
+    sibling_exes: &[String],
+) -> String {
+    let stem = Path::new(uninstaller_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .trim();
+    let lower = stem.to_ascii_lowercase();
+    for prefix in [
+        "uninstall ",
+        "uninstall-",
+        "uninstall_",
+        "uninstaller ",
+        "uninstaller-",
+        "uninstaller_",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest = stem[prefix.len()..].trim();
+            if rest.len() >= 2 {
+                return rest.to_owned();
+            }
+        }
+    }
+    if sibling_exes.len() == 1
+        && let Some(exe_stem) = Path::new(&sibling_exes[0])
+            .file_stem()
+            .and_then(|s| s.to_str())
+        && exe_stem.trim().len() >= 2
+    {
+        return exe_stem.trim().to_owned();
+    }
+    let spaced = folder_name.replace(['-', '_'], " ");
+    spaced
+        .split_whitespace()
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn find_direct_uninstaller(dir: &Path) -> Option<(PathBuf, String, Vec<String>)> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut uninstaller: Option<(PathBuf, String)> = None;
+    let mut other_exes = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy().into_owned();
+        if !fname.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let lower = fname.to_ascii_lowercase();
+        if lower.contains("unins") {
+            if uninstaller.is_none() || lower.starts_with("uninstall") {
+                uninstaller = Some((entry.path(), fname));
+            }
+        } else if !matches!(
+            lower.as_str(),
+            "update.exe" | "updater.exe" | "squirrel.exe" | "elevate.exe" | "crashpad_handler.exe"
+        ) {
+            other_exes.push(fname);
+        }
+    }
+    uninstaller.map(|(path, name)| (path, name, other_exes))
+}
+
+/// Discovers per-user apps installed under `%LOCALAPPDATA%\Programs` that carry a real uninstaller
+/// executable (e.g. `Uninstall Twinkle Tray.exe`) but lack a Windows Registry `Uninstall` key.
+fn collect_local_programs(existing: &[Program]) -> Vec<Program> {
+    let Some(local) = env::var_os("LOCALAPPDATA") else {
+        return Vec::new();
+    };
+    let programs_root = PathBuf::from(local).join("Programs");
+    collect_local_programs_in(&programs_root, existing)
+}
+
+fn collect_local_programs_in(programs_root: &Path, existing: &[Program]) -> Vec<Program> {
+    if !programs_root.is_dir() {
+        return Vec::new();
+    }
+    let existing_locs: Vec<String> = existing
+        .iter()
+        .filter(|p| !p.stale)
+        .flat_map(|p| [&p.location, &p.size_target])
+        .filter(|s| !s.is_empty())
+        .map(|s| clean_path_str(s))
+        .collect();
+    let existing_names: HashSet<String> = existing
+        .iter()
+        .filter(|p| !p.stale)
+        .flat_map(|p| [normalized(&p.name), base_name(p)])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let covered_by_existing = |dir_str: &str| -> bool {
+        existing_locs
+            .iter()
+            .any(|loc| inside(dir_str, loc) || inside(loc, dir_str))
+    };
+
+    let mut found = Vec::new();
+    let mut seen_dirs = HashSet::new();
+    let mut inspect_dir = |dir: &Path| -> bool {
+        let dir_str = clean_path_str(&dir.to_string_lossy());
+        if !useful_direct(&dir_str) || covered_by_existing(&dir_str) {
+            return false;
+        }
+        let Some((uninst_path, uninst_name, other_exes)) = find_direct_uninstaller(dir) else {
+            return false;
+        };
+        let folder_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .trim();
+        let display_name = infer_local_program_name(folder_name, &uninst_name, &other_exes);
+        let norm_name = normalized(&display_name);
+        if display_name.is_empty()
+            || existing_names.contains(&norm_name)
+            || !seen_dirs.insert(dir_str.to_lowercase())
+        {
+            return false;
+        }
+        // The vendor folder is part of the key: two vendors may use the same folder name.
+        let relative = dir
+            .strip_prefix(programs_root)
+            .ok()
+            .and_then(Path::to_str)
+            .unwrap_or(folder_name);
+        let drive = drive_label(dir).unwrap_or_default();
+        let uninst_clean = clean_path_str(&uninst_path.to_string_lossy());
+        found.push(Program {
+            name: display_name,
+            publisher: String::new(),
+            version: String::new(),
+            location: dir_str,
+            key: format!("LocalProgram:{}", normalized(relative)),
+            registry_path: String::new(),
+            uninstall_string: format!("\"{uninst_clean}\""),
+            drive,
+            system_component: false,
+            stale: false,
+            estimated_bytes: 0,
+            size_target: String::new(),
+        });
+        true
+    };
+
+    let Ok(entries) = fs::read_dir(programs_root) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let path_str = clean_path_str(&path.to_string_lossy());
+        if covered_by_existing(&path_str) {
+            continue;
+        }
+        if inspect_dir(&path) {
+            continue;
+        }
+        // Check one vendor level deeper (e.g. `Programs\Vendor\App\Uninstall*.exe`).
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                if sub.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    let _ = inspect_dir(&sub.path());
+                }
+            }
+        }
+    }
+    found
 }
 
 /// Discovers Steam installation directories from Windows Registry (HKCU/HKLM) and standard fallback.
@@ -1248,7 +2549,9 @@ fn scan_at_roots(
     internal_names.sort();
     internal_names.dedup();
     terms.push(program.name.clone());
-    if !program.key.is_empty() {
+    if let Some(family) = msix_package_family(&program.key) {
+        terms.push(family.to_owned());
+    } else if !program.key.is_empty() && !program.key.starts_with("LocalProgram:") {
         terms.push(program.key.clone());
     }
     let mut direct = extra;
@@ -1257,6 +2560,9 @@ fn scan_at_roots(
     }
     if let Some(app_id) = steam_app_id(&program.key) {
         direct.extend(steam_app_extra_dirs(app_id));
+    }
+    if let Some(family) = msix_package_family(&program.key) {
+        direct.extend(msix_app_data_dirs(family));
     }
     if let Some(b) = &baseline {
         terms.extend(b.terms.clone());
@@ -1893,19 +3199,65 @@ fn escape_md_cell(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
+/// Maps a saved inventory path (`.json.gz` or legacy `.json`) to its paired Markdown report.
+pub fn report_md_path(snapshot_path: &Path) -> PathBuf {
+    if let Some(fname) = snapshot_path.file_name().and_then(|n| n.to_str()) {
+        let lower = fname.to_ascii_lowercase();
+        if lower.ends_with(".json.gz") {
+            let stem = &fname[..fname.len() - ".json.gz".len()];
+            return snapshot_path.with_file_name(format!("{stem}.md"));
+        }
+    }
+    snapshot_path.with_extension("md")
+}
+
+/// Far above any real inventory. A damaged or forged file must not fill the memory when expanded.
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+fn read_snapshot_json_bytes(path: &Path) -> Result<Vec<u8>, std::io::Error> {
+    let raw = fs::read(path)?;
+    if raw.starts_with(&[0x1f, 0x8b]) {
+        gunzip(&raw, MAX_SNAPSHOT_BYTES)
+    } else {
+        Ok(raw)
+    }
+}
+
+fn gunzip(raw: &[u8], limit: u64) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(raw)
+        .take(limit + 1)
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
+    }
+    Ok(out)
+}
+
+fn is_snapshot_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".json.gz") || lower.ends_with(".json")
+        })
+}
+
 pub fn save(snapshot: &Snapshot, folder: &Path) -> Result<PathBuf, String> {
+    use std::io::Write;
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let mut name_slug = normalized(&snapshot.program.name);
     if name_slug.is_empty() {
         name_slug = "programa".into();
     }
     let stem = format!("{name_slug}-{}-{}", snapshot.phase, snapshot.timestamp);
-    let json = folder.join(format!("{stem}.json"));
-    write_atomic(
-        &json,
-        &serde_json::to_vec_pretty(snapshot).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let json_gz = folder.join(format!("{stem}.json.gz"));
+    let json = serde_json::to_vec(snapshot).map_err(|e| e.to_string())?;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&json).map_err(|e| e.to_string())?;
+    let compressed = encoder.finish().map_err(|e| e.to_string())?;
+    write_atomic(&json_gz, &compressed).map_err(|e| e.to_string())?;
     let mut md = format!(
         "# {} — {}\n\nData: {} · Arquivos candidatos: {} / {}. Referências no Registro: {}.\n\nNenhuma exclusão foi executada automaticamente. Correspondência não comprova propriedade ou segurança para apagar.\n\n| Arquivo | Tamanho | Estado | Evidência |\n|---|---:|---|---|\n",
         snapshot.program.name,
@@ -1936,7 +3288,7 @@ pub fn save(snapshot: &Snapshot, folder: &Path) -> Result<PathBuf, String> {
         md.push_str(&format!("- {issue}\n"));
     }
     fs::write(folder.join(format!("{stem}.md")), md).map_err(|e| e.to_string())?;
-    Ok(json)
+    Ok(json_gz)
 }
 
 /// What the history list needs to know about a saved inventory. The file itself can have tens of
@@ -1981,10 +3333,10 @@ pub fn history(folder: &Path) -> Vec<InventorySummary> {
     let mut list = Vec::new();
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        if !is_snapshot_file(&path) {
             continue;
         }
-        if let Ok(data) = fs::read(&path)
+        if let Ok(data) = read_snapshot_json_bytes(&path)
             && let Ok(header) = serde_json::from_slice::<Header>(&data)
             && header.schema == 2
         {
@@ -2003,7 +3355,8 @@ pub fn history(folder: &Path) -> Vec<InventorySummary> {
 }
 
 pub fn load_snapshot(path: &Path) -> Result<Snapshot, String> {
-    let data = fs::read(path).map_err(|e| format!("Não foi possível abrir o inventário: {e}"))?;
+    let data = read_snapshot_json_bytes(path)
+        .map_err(|e| format!("Não foi possível abrir o inventário: {e}"))?;
     serde_json::from_slice::<Snapshot>(&data)
         .ok()
         .filter(|s| s.schema == 2)
@@ -2347,24 +3700,34 @@ mod tests {
             examined: 9,
         };
         let path = save(&s, &folder).expect("save snapshot");
-        assert!(
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("programa-Antes-")
-        );
+        let fname = path.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("programa-Antes-") && fname.ends_with(".json.gz"));
+        let raw_disk = fs::read(&path).unwrap();
+        assert!(raw_disk.starts_with(&[0x1f, 0x8b]), "snapshot should be gzip-compressed");
         let loaded = load_snapshot(&path).unwrap();
         assert_eq!(loaded.program.name, s.program.name);
         assert_eq!(loaded.examined, 9);
-        assert!(path.with_extension("md").is_file());
+        assert!(report_md_path(&path).is_file());
+        // Legacy uncompressed `.json` snapshots must remain readable.
+        let legacy_path = folder.join("legado-Antes-100.json");
+        let mut legacy = s.clone();
+        legacy.timestamp = 100;
+        legacy.program.name = "Legado".into();
+        fs::write(&legacy_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(load_snapshot(&legacy_path).unwrap().program.name, "Legado");
+        assert_eq!(
+            report_md_path(&legacy_path),
+            folder.join("legado-Antes-100.md")
+        );
         fs::write(folder.join("quebrado.json"), b"{\"schema\": 2").unwrap();
         fs::write(folder.join("antigo.json"), b"{\"schema\": 1}").unwrap();
         assert!(load_snapshot(&folder.join("quebrado.json")).is_err());
         let list = history(&folder);
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0].program.name, s.program.name);
         assert_eq!((list[0].files, list[0].bytes), (0, 0));
         assert_eq!(list[0].path, path);
+        assert_eq!(list[1].program.name, "Legado");
         let reg_txt = format_registry_export(&s.registry, "Example");
         assert!(reg_txt.contains("HKEY_CURRENT_USER\\Software\\Example"));
         assert!(
@@ -2699,5 +4062,240 @@ mod tests {
             &manifests,
             true
         ));
+    }
+
+    #[test]
+    fn infers_install_folders_safely_and_skips_caches() {
+        assert_eq!(
+            infer_folder_from_exe(r"C:\Program Files (x86)\MSI Afterburner\uninstall.exe")
+                .as_deref(),
+            Some(r"C:\Program Files (x86)\MSI Afterburner")
+        );
+        assert_eq!(
+            infer_folder_from_exe(r"D:\Unity\Editors\6000.3.25f1\Editor\Unity.exe").as_deref(),
+            Some(r"D:\Unity\Editors\6000.3.25f1")
+        );
+        assert_eq!(
+            infer_folder_from_exe(r"C:\Program Files\Mozilla Firefox\uninstall\helper.exe")
+                .as_deref(),
+            Some(r"C:\Program Files\Mozilla Firefox")
+        );
+        // Installer caches, Windows binaries, and steam.exe must never be treated as app roots.
+        assert_eq!(
+            infer_folder_from_exe(
+                r"C:\ProgramData\Package Cache\{6b2575e2-0248-44c3-93f3-2eba040331ed}\runtime.exe"
+            ),
+            None
+        );
+        assert_eq!(
+            infer_folder_from_exe(r"C:\Program Files (x86)\Steam\steam.exe"),
+            None
+        );
+        assert_eq!(
+            infer_folder_from_exe(r"C:\Windows\System32\msiexec.exe"),
+            None
+        );
+    }
+
+    #[test]
+    fn msi_guid_compression_and_single_file_sdb_target() {
+        assert_eq!(
+            compress_msi_guid("{5D2228F9-D69B-4112-A370-2EFCF83E41FE}").as_deref(),
+            Some("9F8222D5B96D21143A07E2CF8FE314EF")
+        );
+        assert_eq!(
+            compress_msi_guid("{A2BC252A-49A2-528F-BF7F-D8AEC3FA3537}").as_deref(),
+            Some("A252CB2A2A94F825FBF78DEA3CAF5373")
+        );
+        assert_eq!(compress_msi_guid("not-a-guid"), None);
+
+        let sdb_cmd = r#"C:\WINDOWS\system32\sdbinst.exe -u "C:\WINDOWS\AppPatch\CustomSDB\{22221111-1111-1111-1111-111111111111}.sdb""#;
+        assert_eq!(
+            extract_single_file_uninstall_target(sdb_cmd).as_deref(),
+            Some(r"C:\WINDOWS\AppPatch\CustomSDB\{22221111-1111-1111-1111-111111111111}.sdb")
+        );
+        assert_eq!(resolve_program_drive("", "", sdb_cmd), "C:");
+
+        assert_eq!(
+            deepest_common_dir(&[
+                PathBuf::from(r"C:\Program Files\OpenRGB\platforms"),
+                PathBuf::from(r"C:\Program Files\OpenRGB\imageformats"),
+            ]),
+            Some(PathBuf::from(r"C:\Program Files\OpenRGB"))
+        );
+    }
+
+    #[test]
+    fn epic_v2_jsonl_replays_updates_and_removals() {
+        assert_eq!(
+            clean_epic_version("++Fortnite+Release-44.00-CL-61384392-Windows"),
+            "44.00"
+        );
+        assert_eq!(clean_epic_version("1.5.2"), "1.5.2");
+
+        let sample = concat!(
+            r#"{"version":1,"entries":3}"#, "\n",
+            r#"{"installationId":"AAA","dir":"C:\\Users\\Ex\\Epic Games\\Fortnite","artifactId":"Fortnite","version":"++Fortnite+Release-43.00-CL-1-Windows"}"#, "\n",
+            r#"{"installationId":"AAA","dir":"C:\\Users\\Ex\\Epic Games\\Fortnite","artifactId":"Fortnite","version":"++Fortnite+Release-44.00-CL-2-Windows"}"#, "\n",
+            r#"{"installationId":"BBB","dir":"D:\\Epic Games\\Rocket League","artifactId":"Sugar","version":"2.40"}"#, "\n",
+            r#"{"installationId":"BBB","deleted":true}"#, "\n"
+        );
+        let parsed = parse_epic_v2_jsonl(sample);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Fortnite");
+        assert_eq!(parsed[0].id, "Fortnite");
+        assert_eq!(parsed[0].version, "44.00");
+        assert_eq!(parsed[0].dir, r"C:\Users\Ex\Epic Games\Fortnite");
+    }
+
+    #[test]
+    fn classifies_and_deduplicates_msix_packages() {
+        assert!(!is_msix_system_component("SpotifyAB.SpotifyMusic", "Spotify"));
+        assert!(!is_msix_system_component("Claude", "Claude"));
+        assert!(!is_msix_system_component("OpenAI.Codex", "ChatGPT"));
+        assert!(!is_msix_system_component("UnityTechnologies.UnityHub", "Unity Hub"));
+        assert!(!is_msix_system_component("Microsoft.Paint", "Paint"));
+        assert!(is_msix_system_component(
+            "Microsoft.HEVCVideoExtension",
+            "Extensões de Vídeo HEVC"
+        ));
+        assert!(is_msix_system_component(
+            "MicrosoftWindows.Client.WebExperience",
+            "Windows Web Experience Pack"
+        ));
+        assert!(is_msix_system_component(
+            "OpenAI.CodexPrimaryRuntime.v26",
+            "Codex Primary Runtime"
+        ));
+        assert!(is_msix_system_component(
+            "Microsoft.DesktopAppInstaller",
+            "Instalador de Aplicativo"
+        ));
+
+        let locs: HashSet<String> = [lower_path(r"C:\Program Files\LocalSend")].into_iter().collect();
+        let names: HashSet<String> = [normalized("LocalSend"), normalized("Microsoft Edge")]
+            .into_iter()
+            .collect();
+        assert!(is_duplicate_msix(
+            "LocalSend.App",
+            "LocalSend MSIX Helper",
+            r"C:\Program Files\WindowsApps\LocalSend.App_1.18.2.0_x64__abc",
+            &locs,
+            &names,
+        ));
+        assert!(is_duplicate_msix(
+            "Microsoft.MicrosoftEdge.Stable",
+            "Microsoft Edge",
+            r"C:\Program Files\WindowsApps\Microsoft.MicrosoftEdge.Stable_1.0",
+            &locs,
+            &names,
+        ));
+        assert!(!is_duplicate_msix(
+            "SpotifyAB.SpotifyMusic",
+            "Spotify",
+            r"C:\Program Files\WindowsApps\SpotifyAB.SpotifyMusic_1.0",
+            &locs,
+            &names,
+        ));
+    }
+
+    #[test]
+    fn discovers_unregistered_local_programs_with_uninstaller() {
+        let base = test_dir().join(format!(
+            "rastro-local-progs-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let twinkle = base.join("twinkle-tray");
+        let registered = base.join("antigravity");
+        let portable_only = base.join("random-tool");
+        let vendor_sys = base.join("CD Projekt Red").join("REDlauncher");
+        fs::create_dir_all(&twinkle).unwrap();
+        fs::create_dir_all(&registered).unwrap();
+        fs::create_dir_all(&portable_only).unwrap();
+        fs::create_dir_all(&vendor_sys).unwrap();
+        fs::write(twinkle.join("Twinkle Tray.exe"), b"bin").unwrap();
+        fs::write(twinkle.join("Uninstall Twinkle Tray.exe"), b"uninst").unwrap();
+        fs::write(registered.join("Uninstall Antigravity.exe"), b"uninst").unwrap();
+        fs::write(portable_only.join("tool.exe"), b"bin").unwrap();
+        fs::write(vendor_sys.join("unins000.exe"), b"uninst").unwrap();
+
+        let existing = vec![
+            Program {
+                name: "Antigravity".into(),
+                location: registered.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Program {
+                name: "REDlauncher".into(),
+                location: vendor_sys.to_string_lossy().into_owned(),
+                system_component: true,
+                ..Default::default()
+            },
+        ];
+
+        let found = collect_local_programs_in(&base, &existing);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Twinkle Tray");
+        assert!(found[0].uninstall_string.contains("Uninstall Twinkle Tray.exe"));
+        assert_eq!(found[0].key, "LocalProgram:twinkletray");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn same_folder_name_from_two_vendors_gives_two_programs() {
+        let base = test_dir().join(format!("rastro-vendors-{}", std::process::id()));
+        for vendor in ["Alfa", "Beta"] {
+            let dir = base.join(vendor).join("Studio");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{vendor} Studio.exe")), b"bin").unwrap();
+            fs::write(dir.join(format!("Uninstall {vendor} Studio.exe")), b"bin").unwrap();
+        }
+        let found = collect_local_programs_in(&base, &[]);
+        let keys: HashSet<_> = found.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(found.len(), 2);
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guessed_folder_never_belongs_to_another_program() {
+        let program = |name: &str, location: &str| Program {
+            name: name.into(),
+            location: location.into(),
+            ..Default::default()
+        };
+        let mut apps = vec![
+            // Declared by the installer.
+            program("Navegador", r"C:\Navegador\Application"),
+            program("Jogo Declarado", r"D:\Jogos\Loja\jogo"),
+            // Guessed from the icon or uninstaller.
+            program("Aplicativo Web", r"C:\Navegador\Application"),
+            program("Jogo Remoto", r"D:\Jogos\Loja"),
+            program("Lancador", r"C:\Lancador"),
+            program("Outro Jogo", r"C:\Lancador"),
+            program("Sozinho", r"C:\Sozinho"),
+        ];
+        discard_shared_inferred_folders(&mut apps, &[2, 3, 4, 5, 6]);
+        let kept: Vec<_> = apps
+            .iter()
+            .filter(|a| !a.location.is_empty())
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(kept, ["Navegador", "Jogo Declarado", "Lancador", "Sozinho"]);
+    }
+
+    #[test]
+    fn damaged_or_oversized_gzip_is_refused() {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&[b' '; 10_000]).unwrap();
+        let packed = encoder.finish().unwrap();
+        assert_eq!(gunzip(&packed, 10_000).unwrap().len(), 10_000);
+        assert!(gunzip(&packed, 9_999).is_err());
+        assert!(gunzip(&packed[..packed.len() / 2], 10_000).is_err());
     }
 }

@@ -1,7 +1,7 @@
 use crate::audit::{self, Program, RegistryEntry};
 use crate::cleanup;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
     os::windows::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
@@ -1477,7 +1477,32 @@ struct MeasuredFolder {
     preview: Vec<PreviewEntry>,
 }
 
-/// Measures a folder in one pass using `DirEntry::metadata()` (no extra calls per file),
+fn filetime_to_unix_secs(low: u32, high: u32) -> u64 {
+    const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+    let ticks = (u64::from(high) << 32) | u64::from(low);
+    ticks.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10_000_000
+}
+
+fn is_save_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "savegames" | "saves" | "savedata" | "datastorage" | "demos" | "replays"
+    )
+}
+
+fn is_save_file_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            e.eq_ignore_ascii_case("sav")
+                || e.eq_ignore_ascii_case("save")
+                || e.eq_ignore_ascii_case("replay")
+        })
+}
+
+/// Measures a folder in one native `FindFirstFileExW` (`FindExInfoBasic` +
+/// `FIND_FIRST_EX_LARGE_FETCH`) pass with zero per-file `PathBuf` or `HashMap` allocations,
 /// computing size, file/save counts, portable `.exe` detection (depth <= 2),
 /// and a preview with the 8 largest files/subfolders inside.
 fn measure_folder(
@@ -1486,6 +1511,19 @@ fn measure_folder(
     cancel: &AtomicBool,
     issues: &mut Vec<String>,
 ) -> Result<MeasuredFolder, String> {
+    use crate::sizes;
+    use windows::{
+        Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FIND_FIRST_EX_LARGE_FETCH,
+                FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+                WIN32_FIND_DATAW,
+            },
+        },
+        core::PCWSTR,
+    };
+
     let mut bytes = 0u64;
     let mut files = 0usize;
     let mut saves = 0usize;
@@ -1497,100 +1535,156 @@ fn measure_folder(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    // Aggregate top-level direct children for instant inspector preview.
-    let mut top_buckets: HashMap<String, PreviewEntry> = HashMap::new();
+    // Direct children indexed directly from the traversal stack (no HashMap / strip_prefix).
+    let mut top_buckets: Vec<PreviewEntry> = Vec::new();
+    let root_wide = sizes::to_extended_wide(&path.to_string_lossy());
+    let root_in_save = cleanup::is_game_save(path);
+    let mut stack: Vec<(Vec<u16>, usize, bool, Option<usize>)> =
+        vec![(root_wide, 0, root_in_save, None)];
+    let mut pattern: Vec<u16> = Vec::with_capacity(280);
+    let mut find_data = WIN32_FIND_DATAW::default();
 
-    for entry in WalkDir::new(path)
-        .follow_links(false)
-        .follow_root_links(false)
-    {
+    while let Some((dir_wide, dir_depth, in_save_dir, bucket_idx)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             return Err("Varredura cancelada.".into());
         }
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                if issues.len() < 30 {
-                    issues.push(e.to_string());
+        pattern.clear();
+        pattern.extend_from_slice(&dir_wide);
+        if pattern.last().copied() != Some(b'\\' as u16) {
+            pattern.push(b'\\' as u16);
+        }
+        pattern.push(b'*' as u16);
+        pattern.push(0);
+
+        let handle = unsafe {
+            FindFirstFileExW(
+                PCWSTR(pattern.as_ptr()),
+                FindExInfoBasic,
+                (&raw mut find_data).cast(),
+                FindExSearchNameMatch,
+                None,
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        let handle = match handle {
+            Ok(h) if h != INVALID_HANDLE_VALUE => h,
+            Ok(_) => continue,
+            Err(err) => {
+                let code = err.code().0 as u32 & 0xFFFF;
+                if code != ERROR_FILE_NOT_FOUND.0
+                    && code != ERROR_NO_MORE_FILES.0
+                    && issues.len() < 30
+                {
+                    issues.push(format!("Não foi possível ler subpasta em {}", path.display()));
                 }
                 continue;
             }
         };
-        if entry.path_is_symlink() {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if cleanup::is_unsafe_reparse(entry.path(), meta.file_attributes()) {
-            continue;
-        }
-        if let Ok(mod_time) = meta.modified()
-            && let Ok(dur) = mod_time.duration_since(UNIX_EPOCH)
-        {
-            latest = latest.max(dur.as_secs());
-        }
 
-        let depth = entry.depth();
-        if depth == 1 {
-            let child_name = entry.file_name().to_string_lossy().into_owned();
-            let is_dir = meta.is_dir();
-            top_buckets.entry(child_name.clone()).or_insert(PreviewEntry {
-                name: child_name,
-                is_dir,
-                bytes: 0,
-                files: 0,
-                has_saves: false,
-            });
-        }
+        let entry_depth = dir_depth + 1;
+        let mut ticks = 0u32;
+        loop {
+            ticks = ticks.wrapping_add(1);
+            if ticks.is_multiple_of(128) && cancel.load(Ordering::Relaxed) {
+                unsafe {
+                    let _ = FindClose(handle);
+                }
+                return Err("Varredura cancelada.".into());
+            }
+            if !sizes::is_dot_entry(&find_data.cFileName) {
+                let attrs = find_data.dwFileAttributes;
+                let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+                let reparse_tag = if is_reparse { find_data.dwReserved0 } else { 0 };
+                let unsafe_reparse = is_reparse && !cleanup::is_cloud_reparse_tag(reparse_tag);
 
-        if meta.is_file() {
-            let file_len = meta.len();
-            let is_save = cleanup::is_game_save(entry.path());
-            bytes += file_len;
-            files += 1;
-            if is_save {
-                saves += 1;
-            }
-            if detect_portable_exe
-                && !has_exe
-                && depth <= 2
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            {
-                has_exe = true;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(path)
-                && let Some(first) = rel.components().next()
-            {
-                let key = first.as_os_str().to_string_lossy().into_owned();
-                let is_dir = depth > 1;
-                let bucket = top_buckets.entry(key.clone()).or_insert(PreviewEntry {
-                    name: key,
-                    is_dir,
-                    bytes: 0,
-                    files: 0,
-                    has_saves: false,
-                });
-                bucket.bytes += file_len;
-                bucket.files += 1;
-                if is_save {
-                    bucket.has_saves = true;
+                if !unsafe_reparse {
+                    let mtime = filetime_to_unix_secs(
+                        find_data.ftLastWriteTime.dwLowDateTime,
+                        find_data.ftLastWriteTime.dwHighDateTime,
+                    );
+                    latest = latest.max(mtime);
+
+                    let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                    let name_len = find_data
+                        .cFileName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(find_data.cFileName.len());
+                    let name_slice = &find_data.cFileName[..name_len];
+                    let entry_name = String::from_utf16_lossy(name_slice);
+
+                    let active_bucket = if entry_depth == 1 {
+                        let idx = top_buckets.len();
+                        top_buckets.push(PreviewEntry {
+                            name: entry_name.clone(),
+                            is_dir,
+                            bytes: 0,
+                            files: 0,
+                            has_saves: false,
+                        });
+                        Some(idx)
+                    } else {
+                        bucket_idx
+                    };
+
+                    if is_dir {
+                        let mut child_wide = Vec::with_capacity(dir_wide.len() + 1 + name_len);
+                        child_wide.extend_from_slice(&dir_wide);
+                        if child_wide.last().copied() != Some(b'\\' as u16) {
+                            child_wide.push(b'\\' as u16);
+                        }
+                        child_wide.extend_from_slice(name_slice);
+                        let child_in_save = in_save_dir || is_save_dir_name(&entry_name);
+                        stack.push((child_wide, entry_depth, child_in_save, active_bucket));
+                    } else {
+                        let file_len = if sizes::is_cloud_only_placeholder(attrs, reparse_tag) {
+                            0
+                        } else {
+                            (u64::from(find_data.nFileSizeHigh) << 32)
+                                | u64::from(find_data.nFileSizeLow)
+                        };
+                        let is_save = in_save_dir || is_save_file_name(&entry_name);
+                        bytes = bytes.saturating_add(file_len);
+                        files += 1;
+                        if is_save {
+                            saves += 1;
+                        }
+                        if detect_portable_exe
+                            && !has_exe
+                            && entry_depth <= 2
+                            && Path::new(&entry_name)
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                        {
+                            has_exe = true;
+                        }
+                        if let Some(idx) = active_bucket {
+                            let bucket = &mut top_buckets[idx];
+                            bucket.bytes = bucket.bytes.saturating_add(file_len);
+                            bucket.files += 1;
+                            if is_save {
+                                bucket.has_saves = true;
+                            }
+                        }
+                    }
                 }
             }
+            if unsafe { FindNextFileW(handle, &mut find_data) }.is_err() {
+                break;
+            }
+        }
+        unsafe {
+            let _ = FindClose(handle);
         }
     }
 
-    let mut preview: Vec<PreviewEntry> = top_buckets.into_values().collect();
-    preview.sort_by(|a, b| {
+    top_buckets.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
             .then_with(|| b.files.cmp(&a.files))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    preview.truncate(PREVIEW_LIMIT);
+    top_buckets.truncate(PREVIEW_LIMIT);
 
     Ok(MeasuredFolder {
         bytes,
@@ -1598,7 +1692,7 @@ fn measure_folder(
         saves,
         has_exe,
         last_modified: latest,
-        preview,
+        preview: top_buckets,
     })
 }
 

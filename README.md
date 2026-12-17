@@ -15,7 +15,13 @@ Programa para Windows que encontra as sobras de programas que você já desinsta
 
 - **Sobras**: compara as pastas de dados do Windows com os programas instalados e mostra as que parecem não ter mais dono. Também dá para procurar pelo nome de um programa.
 - **Desinstalar**: mostra o tamanho de cada programa, anota os arquivos dele assim que você o seleciona, abre o desinstalador oficial e, quando a remoção termina, mostra sozinho o que ficou para trás.
+- **Disco**: mapa do espaço usado em qualquer unidade ou pasta, por pasta ou por tipo de arquivo, com a lista dos maiores arquivos. O que você não quer mais vai para a Lixeira dali mesmo; pastas do sistema e de programas instalados ficam protegidas.
 - **Histórico**: guarda as análises feitas, com um relatório de cada uma.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/imagens/disco-escuro.png">
+  <img alt="Mapa do disco com as pastas e os arquivos no tamanho que ocupam e, ao lado, a lista do maior para o menor" src="docs/imagens/disco-claro.png">
+</picture>
 
 ## Instalar
 
@@ -59,6 +65,8 @@ Para remover o Rastro, apague o `Rastro.exe` e essa pasta.
 | `Ctrl+F` | Ir para a busca |
 | `F5` | Atualizar |
 | `Esc` | Fechar a janela aberta ou o aviso |
+| `Backspace` ou `Alt+←` | Voltar à pasta anterior, no Disco |
+| `Alt+↑` | Subir uma pasta, no Disco |
 | `Tab` e `Espaço` | Navegar e acionar pelo teclado |
 
 ## Compilar
@@ -84,6 +92,7 @@ Os testes marcados como `ignored` usam a Lixeira e as pastas reais do computador
 | `src/audit.rs` | Programas instalados, análise antes e depois, relatórios |
 | `src/cleanup.rs` | Conferências de segurança e envio à Lixeira |
 | `src/sizes.rs` | Tamanho dos programas, medido em segundo plano |
+| `src/disk_map.rs` | Leitura do disco em segundo plano e cálculo do mapa |
 | `src/ui/` | Interface |
 
 Depois de mudar dependências, rode `scripts\gerar-licencas.ps1`.

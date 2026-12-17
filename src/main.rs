@@ -2,6 +2,7 @@
 
 mod audit;
 mod cleanup;
+mod disk_map;
 mod logo;
 mod orphans;
 mod sizes;

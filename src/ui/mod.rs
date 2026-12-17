@@ -1,4 +1,7 @@
 pub mod components;
+pub mod disk_colors;
+pub mod disk_map_view;
+pub mod disk_place;
 pub mod history_view;
 pub mod icons;
 pub mod modals;
@@ -9,17 +12,19 @@ pub mod uninstall_view;
 use crate::{
     audit::{self, InventorySummary, Program, Snapshot},
     cleanup,
+    disk_map::{self, DiskScanProgress, DiskTree, DriveInfo, FileCategory, NodeId, TreemapTile},
     orphans::{self, Confidence, NameSearchResult, OrphanGroup, OrphanReport},
     sizes::{self, Size},
     ui::{
         components::{ToastState, icon_button, nav_rail_item, toast_overlay},
+        disk_place::{DiskPlace, DiskRow},
         icons::{Icon, paint_brand_emblem},
         theme::{Palette, ThemeMode, apply_theme, configure_fonts, font_body, font_semibold},
     },
 };
 use eframe::egui::{self, RichText, Vec2};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -36,7 +41,21 @@ static LOG_COUNTER: AtomicU64 = AtomicU64::new(1);
 pub enum Tab {
     Orphans,
     Uninstall,
+    DiskMap,
     History,
+}
+
+/// What the list of the Disco tab shows about the open folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiskListMode {
+    Content,
+    LargestFiles,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DiskColorMode {
+    ByFolder,
+    ByCategory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -200,6 +219,16 @@ pub enum UiAction {
     ConfirmCleanup,
     DismissCleanupModal,
     ExportRegistry { title: String, is_name_search: bool, copy_only: bool },
+    SelectDisk(PathBuf),
+    ScanDisk(PathBuf),
+    CancelDiskScan,
+    PickDiskFolder,
+    ToggleAutoScanDisks,
+    DiskNavigate(NodeId),
+    DiskBack,
+    DiskSelect(Option<NodeId>),
+    /// Shows or hides the content of a folder in the list.
+    DiskToggle(NodeId),
     ShowToast(String, bool),
     DismissToast,
 }
@@ -208,6 +237,12 @@ enum Event {
     Programs(Vec<Program>),
     /// One more program folder measured, or `None` when the job ended.
     ProgramSize(u64, Option<(String, Option<Size>)>),
+    /// Drives and install folders recovered in background from Windows Installer components.
+    MsiEnriched(u64, Vec<audit::MsiEnrichment>),
+    DrivesLoaded(Vec<DriveInfo>),
+    DiskFolderPicked(Option<PathBuf>),
+    DiskScanProgress(u64, DiskScanProgress),
+    DiskScanFinished(u64, Result<DiskTree, String>),
     History { list: Vec<InventorySummary>, announce: bool },
     SnapshotLoaded(u64, PathBuf, Result<Arc<Snapshot>, String>),
     Progress(u64, String),
@@ -234,6 +269,20 @@ pub enum AuditPhase {
 /// How long the list of programs is checked after the uninstaller opens. Later removals are still
 /// noticed when the window gets the focus.
 const UNINSTALL_WATCH: Duration = Duration::from_secs(15 * 60);
+
+pub struct CachedDisk {
+    pub tree: Arc<DiskTree>,
+    pub place: DiskPlace,
+    pub filter: String,
+    pub last_used: u64,
+}
+
+const MAX_CACHED_DISKS: usize = 6;
+const DISK_LARGEST_FILES: usize = 300;
+
+fn disk_cache_key(path: &Path) -> String {
+    audit::clean_path_str(&path.to_string_lossy()).to_lowercase()
+}
 
 /// Application data. The views only read it and answer with actions.
 pub struct AppData {
@@ -280,6 +329,21 @@ pub struct AppData {
     pub selected_snapshot_roots: BTreeSet<PathBuf>,
     pub selected_snapshot_files: BTreeSet<PathBuf>,
 
+    // Disk Map state
+    pub auto_scan_disks: bool,
+    pub disk_drives: Vec<DriveInfo>,
+    pub disk_tree: Option<Arc<DiskTree>>,
+    pub disk_cache: BTreeMap<String, CachedDisk>,
+    pub disk_cache_tick: u64,
+    pub disk_rev: u64,
+    pub disk_scan_target: Option<PathBuf>,
+    pub disk_scan_busy: bool,
+    pub disk_scan_background: bool,
+    pub disk_scan_progress: Option<DiskScanProgress>,
+    pub disk_place: DiskPlace,
+    /// Changes when folders are expanded or collapsed in the list.
+    pub disk_list_rev: u64,
+
     // Modals & status
     pub show_ignored_modal: bool,
     pub show_stale_modal: bool,
@@ -296,6 +360,13 @@ pub struct AppData {
 impl AppData {
     pub fn busy(&self) -> bool {
         self.scan_busy || self.cleanup_busy || self.verifying()
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.confirmation.is_some()
+            || self.show_ignored_modal
+            || self.show_stale_modal
+            || self.pending_inventory_delete.is_some()
     }
 
     pub fn verifying(&self) -> bool {
@@ -341,6 +412,59 @@ impl AppData {
             .iter()
             .any(|a| !a.stale && audit::same_program(a, program))
     }
+
+    pub fn is_disk_cached(&self, root: &str) -> bool {
+        let key = audit::clean_path_str(root).to_lowercase();
+        self.disk_cache.contains_key(&key)
+            || self
+                .disk_tree
+                .as_ref()
+                .is_some_and(|t| disk_cache_key(&t.root_path) == key)
+    }
+
+    pub fn is_disk_scanning(&self, root: &str) -> bool {
+        self.disk_scan_busy
+            && self
+                .disk_scan_target
+                .as_ref()
+                .is_some_and(|t| disk_cache_key(t) == audit::clean_path_str(root).to_lowercase())
+    }
+
+    /// Whether the Disco tab shows the progress instead of the map. Reading again the drive on
+    /// screen keeps the current map in place until the new one is ready.
+    pub fn disk_scan_blocking(&self) -> bool {
+        self.disk_scan_busy
+            && self.disk_tree.as_ref().is_none_or(|tree| {
+                !self.disk_scan_background && !self.is_disk_scanning(&tree.root_path.to_string_lossy())
+            })
+    }
+
+    /// Installed program whose folder is `path` or contains it. The deepest folder wins.
+    pub fn program_at(&self, path: &str) -> Option<usize> {
+        const STORE_DATA: &str = r"\appdata\local\packages\";
+        let lower = path.to_lowercase();
+        if let Some((_, rest)) = lower.split_once(STORE_DATA.trim_end_matches('\\')) {
+            let family = rest.trim_start_matches('\\').split('\\').next()?;
+            return self.apps.iter().position(|a| {
+                audit::msix_package_family(&a.key).is_some_and(|f| f.eq_ignore_ascii_case(family))
+            });
+        }
+        self.apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.stale && !a.location.is_empty())
+            .filter(|(_, a)| audit::inside(path, &a.location))
+            .max_by_key(|(_, a)| (a.location.len(), !a.system_component))
+            .map(|(idx, _)| idx)
+    }
+
+    /// Number of installed programs inside `path`.
+    pub fn programs_inside(&self, path: &str) -> usize {
+        self.apps
+            .iter()
+            .filter(|a| !a.stale && !a.location.is_empty() && audit::inside(&a.location, path))
+            .count()
+    }
 }
 
 /// "1 pasta", "2.914 pastas".
@@ -375,6 +499,10 @@ pub struct UiInputs {
     pub ignored_search: String,
     pub accept_saves: bool,
     pub focus_search: bool,
+    pub disk_filter: String,
+    pub disk_color_mode: DiskColorMode,
+    pub disk_list_mode: DiskListMode,
+    pub disk_hovered: Option<NodeId>,
 }
 
 /// Pre-computed filtered/sorted index caches so 30,000+ rows stay locked at 60+ FPS.
@@ -409,6 +537,18 @@ pub struct ViewCaches {
 
     roots_rev: u64,
     pub snapshot_roots: Vec<(PathBuf, usize, u64)>,
+
+    disk_rows_key: (u64, u64, bool, String),
+    pub disk_rows: Vec<DiskRow>,
+    /// Changes when the list of the Disco tab shows other items.
+    disk_rows_rev: u64,
+    pub treemap_cache_key: (u64, NodeId, i32, i32),
+    pub treemap_tiles: Vec<TreemapTile>,
+    /// Changes when other blocks come on screen.
+    pub treemap_rev: u64,
+    pub kinds_key: (u64, NodeId),
+    /// File types inside the folder on screen, largest first.
+    pub kinds: Vec<(FileCategory, u64)>,
 }
 
 impl ViewCaches {
@@ -563,6 +703,8 @@ impl ViewCaches {
                 if needle.is_empty()
                     || audit::normalized(&p.name).contains(&needle)
                     || audit::normalized(&p.publisher).contains(&needle)
+                    || audit::msix_package_family(&p.key)
+                        .is_some_and(|fam| audit::normalized(fam).contains(&needle))
                 {
                     self.app_indices.push(idx);
                 }
@@ -674,6 +816,25 @@ impl ViewCaches {
                 }
             }
         }
+
+        // 7. Rows of the Disco tab
+        let largest = inputs.disk_list_mode == DiskListMode::LargestFiles;
+        let key = (data.disk_rev, data.disk_list_rev, largest, inputs.disk_filter.clone());
+        if self.disk_rows_key != key {
+            self.disk_rows_key = key;
+            self.disk_rows_rev += 1;
+            self.disk_rows = data.disk_tree.as_ref().map_or_else(Vec::new, |tree| {
+                let needle = inputs.disk_filter.trim();
+                if largest {
+                    tree.largest_files(data.disk_place.folder, DISK_LARGEST_FILES, needle)
+                        .into_iter()
+                        .map(|(id, group)| DiskRow { id, group, depth: 0 })
+                        .collect()
+                } else {
+                    data.disk_place.rows(tree, needle)
+                }
+            });
+        }
     }
 }
 
@@ -691,12 +852,24 @@ pub struct Rastro {
     /// The user asked for fresh numbers, so known sizes are measured again.
     sizes_outdated: bool,
     sizes_cancel: Arc<AtomicBool>,
+    disk_job_id: u64,
+    disk_cancel: Arc<AtomicBool>,
+    /// Set while a disk scan should give way to everything else; cleared when the user waits for it.
+    disk_gentle: Arc<AtomicBool>,
+    /// Sent to the Recycle Bin during a disk scan, which may have read them before.
+    recycled_during_disk_scan: Vec<PathBuf>,
+    /// Avoids waking the GPU during silent background disk pre-scans on other tabs.
+    disk_progress_visible: Arc<AtomicBool>,
+    disk_preload_queue: VecDeque<PathBuf>,
+    initial_orphans_done: bool,
+    initial_sizes_done: bool,
+    startup_disk_preload_started: bool,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
     last_watch_poll: Instant,
     east_asian_fonts: theme::EastAsianFonts,
-    names_rev: [u64; 5],
+    names_rev: [u64; 8],
 }
 
 /// Portable when a `dados` folder sits next to the executable; otherwise the per-user data folder,
@@ -740,9 +913,24 @@ fn windows_theme() -> ThemeMode {
     }
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Preferences {
     tema: Option<String>,
+    #[serde(default = "default_true")]
+    mapear_discos_ao_abrir: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            tema: None,
+            mapear_discos_ao_abrir: true,
+        }
+    }
 }
 
 impl Preferences {
@@ -762,7 +950,7 @@ impl Preferences {
     }
 }
 
-fn save_theme(dados: &Path, mode: ThemeMode) -> std::io::Result<()> {
+fn save_preferences(dados: &Path, mode: ThemeMode, auto_scan_disks: bool) -> std::io::Result<()> {
     let tema = match mode {
         ThemeMode::Light => "claro",
         ThemeMode::Dark => "escuro",
@@ -770,6 +958,7 @@ fn save_theme(dados: &Path, mode: ThemeMode) -> std::io::Result<()> {
     std::fs::create_dir_all(dados)?;
     let data = serde_json::to_vec_pretty(&Preferences {
         tema: Some(tema.into()),
+        mapear_discos_ao_abrir: auto_scan_disks,
     })?;
     audit::write_atomic(&dados.join("preferencias.json"), &data)
 }
@@ -790,7 +979,9 @@ impl Rastro {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_fonts(&cc.egui_ctx);
         let dados = resolve_data_dir();
-        let theme_mode = Preferences::load(&dados).theme();
+        let prefs = Preferences::load(&dados);
+        let theme_mode = prefs.theme();
+        let auto_scan_disks = prefs.mapear_discos_ao_abrir;
         let palette = apply_theme(&cc.egui_ctx, theme_mode);
         let (tx, rx) = mpsc::channel();
         let ignored = orphans::load_ignored(&dados);
@@ -830,6 +1021,18 @@ impl Rastro {
                 selected_file: None,
                 selected_snapshot_roots: BTreeSet::new(),
                 selected_snapshot_files: BTreeSet::new(),
+                auto_scan_disks,
+                disk_drives: Vec::new(),
+                disk_tree: None,
+                disk_cache: BTreeMap::new(),
+                disk_cache_tick: 0,
+                disk_rev: 1,
+                disk_scan_target: None,
+                disk_scan_busy: false,
+                disk_scan_background: false,
+                disk_scan_progress: None,
+                disk_place: DiskPlace::default(),
+                disk_list_rev: 0,
                 show_ignored_modal: false,
                 show_stale_modal: false,
                 confirmation: None,
@@ -865,6 +1068,10 @@ impl Rastro {
                 ignored_search: String::new(),
                 accept_saves: false,
                 focus_search: false,
+                disk_filter: String::new(),
+                disk_color_mode: DiskColorMode::ByFolder,
+                disk_list_mode: DiskListMode::Content,
+                disk_hovered: None,
             },
             caches: ViewCaches::default(),
             palette,
@@ -876,14 +1083,24 @@ impl Rastro {
             sizes_job_id: 0,
             sizes_outdated: false,
             sizes_cancel: Default::default(),
+            disk_job_id: 0,
+            disk_cancel: Default::default(),
+            disk_gentle: Default::default(),
+            recycled_during_disk_scan: Vec::new(),
+            disk_progress_visible: Arc::new(AtomicBool::new(false)),
+            disk_preload_queue: VecDeque::new(),
+            initial_orphans_done: false,
+            initial_sizes_done: false,
+            startup_disk_preload_started: false,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
             last_watch_poll: Instant::now(),
             east_asian_fonts: Default::default(),
-            names_rev: [0; 5],
+            names_rev: [0; 8],
         };
         app.reload_history(&cc.egui_ctx, false);
+        app.refresh_drives(&cc.egui_ctx);
         // Also delivers the list of installed programs.
         app.start_orphan_scan(&cc.egui_ctx);
         app
@@ -915,12 +1132,19 @@ impl Rastro {
     /// when the user opens the Desinstalar screen.
     fn measure_programs(&mut self, ctx: &egui::Context) {
         let outdated = std::mem::take(&mut self.sizes_outdated);
-        let folders = if outdated {
+        let mut folders = if outdated {
             sizes::pending(&self.data.apps, &BTreeMap::<String, ()>::new())
         } else {
             sizes::pending(&self.data.apps, &self.data.program_sizes)
         };
-        if folders.is_empty() {
+        let needs_msi = self
+            .data
+            .apps
+            .iter()
+            .any(|p| !p.stale && (p.location.is_empty() || p.drive.is_empty()));
+        if folders.is_empty() && !needs_msi {
+            self.initial_sizes_done = true;
+            self.maybe_start_disk_preload(ctx);
             return;
         }
         self.sizes_cancel.store(true, Ordering::Relaxed);
@@ -928,13 +1152,44 @@ impl Rastro {
         self.sizes_job_id += 1;
         let job_id = self.sizes_job_id;
         let cancel = self.sizes_cancel.clone();
-        let apps = self.data.apps.clone();
+        let mut apps = self.data.apps.clone();
+        let known_sizes: BTreeSet<String> = if outdated {
+            BTreeSet::new()
+        } else {
+            self.data.program_sizes.keys().cloned().collect()
+        };
         let refresh = ctx.clone();
         self.run(ctx, move |tx| {
-            sizes::measure(folders, &apps, &cancel, |folder, size| {
-                let _ = tx.send(Event::ProgramSize(job_id, Some((folder, size))));
-                refresh.request_repaint();
-            });
+            audit::use_background_priority();
+            if needs_msi {
+                let enriched = audit::resolve_msi_enrichments(&apps, outdated, &cancel);
+                if !cancel.load(Ordering::Relaxed) && !enriched.is_empty() {
+                    for item in &enriched {
+                        for app in apps.iter_mut().filter(|a| a.key == item.key) {
+                            if app.location.is_empty() && !item.location.is_empty() {
+                                app.location = item.location.clone();
+                            }
+                            if app.drive.is_empty() && !item.drive.is_empty() {
+                                app.drive = item.drive.clone();
+                            }
+                        }
+                        if !item.location.is_empty() {
+                            let key = audit::clean_path_str(&item.location).to_lowercase();
+                            if !known_sizes.contains(&key) {
+                                folders.insert(key);
+                            }
+                        }
+                    }
+                    let _ = tx.send(Event::MsiEnriched(job_id, enriched));
+                    refresh.request_repaint();
+                }
+            }
+            if !folders.is_empty() && !cancel.load(Ordering::Relaxed) {
+                sizes::measure(folders, &apps, &cancel, |folder, size| {
+                    let _ = tx.send(Event::ProgramSize(job_id, Some((folder, size))));
+                    refresh.request_repaint();
+                });
+            }
             Event::ProgramSize(job_id, None)
         });
     }
@@ -947,6 +1202,198 @@ impl Rastro {
         });
     }
 
+    fn refresh_drives(&self, ctx: &egui::Context) {
+        self.run(ctx, |_| Event::DrivesLoaded(disk_map::list_drives()));
+    }
+
+    fn stash_active_disk(&mut self) {
+        let Some(tree) = self.data.disk_tree.take() else {
+            return;
+        };
+        let key = disk_cache_key(&tree.root_path);
+        self.data.disk_cache_tick += 1;
+        let tick = self.data.disk_cache_tick;
+        self.data.disk_cache.insert(
+            key,
+            CachedDisk {
+                tree,
+                place: std::mem::take(&mut self.data.disk_place),
+                filter: self.inputs.disk_filter.clone(),
+                last_used: tick,
+            },
+        );
+        self.trim_disk_cache();
+    }
+
+    fn trim_disk_cache(&mut self) {
+        while self.data.disk_cache.len() > MAX_CACHED_DISKS {
+            let oldest = self
+                .data
+                .disk_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(victim) = oldest else {
+                break;
+            };
+            self.data.disk_cache.remove(&victim);
+        }
+    }
+
+    fn maybe_start_disk_preload(&mut self, ctx: &egui::Context) {
+        if self.startup_disk_preload_started
+            || !self.data.auto_scan_disks
+            || !self.initial_orphans_done
+            || !self.initial_sizes_done
+            || self.data.disk_drives.is_empty()
+        {
+            return;
+        }
+        self.startup_disk_preload_started = true;
+        self.queue_fixed_drives_preload(ctx);
+    }
+
+    fn queue_fixed_drives_preload(&mut self, ctx: &egui::Context) {
+        for drive in &self.data.disk_drives {
+            if drive.is_removable {
+                continue;
+            }
+            if self.data.is_disk_cached(&drive.root) || self.data.is_disk_scanning(&drive.root) {
+                continue;
+            }
+            let path = PathBuf::from(&drive.root);
+            let key = disk_cache_key(&path);
+            if !self
+                .disk_preload_queue
+                .iter()
+                .any(|p| disk_cache_key(p) == key)
+            {
+                self.disk_preload_queue.push_back(path);
+            }
+        }
+        self.start_next_preload(ctx);
+    }
+
+    fn start_next_preload(&mut self, ctx: &egui::Context) {
+        if !self.data.auto_scan_disks || self.data.disk_scan_busy {
+            return;
+        }
+        while let Some(next) = self.disk_preload_queue.pop_front() {
+            let root_str = next.to_string_lossy();
+            if self.data.is_disk_cached(&root_str) {
+                continue;
+            }
+            self.start_disk_scan(next, true, ctx);
+            break;
+        }
+    }
+
+    fn select_or_scan_disk(&mut self, root: PathBuf, ctx: &egui::Context) {
+        let key = disk_cache_key(&root);
+        let shown = self
+            .data
+            .disk_tree
+            .as_ref()
+            .is_some_and(|t| disk_cache_key(&t.root_path) == key);
+        if shown || self.data.disk_cache.contains_key(&key) {
+            // The map is ready: whatever is being read goes on without hiding it.
+            self.data.disk_scan_background = self.data.disk_scan_busy;
+        }
+        if shown {
+            return;
+        }
+        // If this exact drive is already being pre-scanned in background, promote it to foreground
+        // instead of restarting from scratch.
+        if self.data.disk_scan_busy
+            && self.data.disk_scan_background
+            && self
+                .data
+                .disk_scan_target
+                .as_ref()
+                .is_some_and(|t| disk_cache_key(t) == key)
+        {
+            self.data.disk_scan_background = false;
+            self.disk_gentle.store(false, Ordering::Relaxed);
+            self.data.status = format!("Mapeando {}…", root.display());
+            return;
+        }
+        if let Some(cached) = self.data.disk_cache.remove(&key) {
+            self.stash_active_disk();
+            let bytes = cached.tree.node(0).map_or(0, |n| n.bytes);
+            let files = cached.tree.node(0).map_or(0, |n| n.files as usize);
+            if !self.data.disk_scan_busy {
+                self.data.disk_scan_target = Some(cached.tree.root_path.clone());
+            }
+            self.data.disk_tree = Some(cached.tree);
+            self.data.disk_place = cached.place;
+            self.inputs.disk_filter = cached.filter;
+            self.data.disk_rev += 1;
+            self.data.status = format!(
+                "{} em {}, em {}",
+                audit::bytes(bytes),
+                count_of(files, "arquivo", "arquivos"),
+                root.to_string_lossy().trim_end_matches('\\'),
+            );
+            return;
+        }
+        self.start_disk_scan(root, false, ctx);
+    }
+
+    fn start_disk_scan(&mut self, root: PathBuf, background: bool, ctx: &egui::Context) {
+        // If a different drive was pre-scanning in background, put it back in the queue so it
+        // finishes after the user's chosen drive.
+        if self.data.disk_scan_busy
+            && self.data.disk_scan_background
+            && let Some(prev) = self.data.disk_scan_target.clone()
+            && self.data.auto_scan_disks
+        {
+            let prev_key = disk_cache_key(&prev);
+            if !self
+                .disk_preload_queue
+                .iter()
+                .any(|p| disk_cache_key(p) == prev_key)
+            {
+                self.disk_preload_queue.push_front(prev);
+            }
+        }
+        let key = disk_cache_key(&root);
+        self.disk_preload_queue
+            .retain(|p| disk_cache_key(p) != key);
+
+        self.disk_cancel.store(true, Ordering::Relaxed);
+        self.disk_job_id += 1;
+        let job_id = self.disk_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.disk_cancel = cancel.clone();
+        let gentle = Arc::new(AtomicBool::new(background));
+        self.disk_gentle = Arc::clone(&gentle);
+        self.recycled_during_disk_scan.clear();
+
+        self.data.disk_scan_target = Some(root.clone());
+        self.data.disk_scan_busy = true;
+        self.data.disk_scan_background = background;
+        self.data.disk_scan_progress = None;
+        if !background {
+            self.data.error = None;
+            self.data.status = format!("Mapeando {}…", root.display());
+        }
+
+        let show_progress = !background || self.data.tab == Tab::DiskMap;
+        self.disk_progress_visible
+            .store(show_progress, Ordering::Relaxed);
+        let progress_visible = Arc::clone(&self.disk_progress_visible);
+        let refresh = ctx.clone();
+        self.run(ctx, move |tx| {
+            let result = disk_map::scan_disk(&root, &gentle, &cancel, |prog| {
+                if progress_visible.load(Ordering::Relaxed) {
+                    let _ = tx.send(Event::DiskScanProgress(job_id, prog));
+                    refresh.request_repaint();
+                }
+            });
+            Event::DiskScanFinished(job_id, result)
+        });
+    }
+
     fn load_missing_fonts(&mut self, ctx: &egui::Context) {
         let d = &self.data;
         let rev = [
@@ -955,6 +1402,9 @@ impl Rastro {
             d.orphan_rev,
             d.name_search_rev,
             d.result_rev,
+            d.disk_rev,
+            self.caches.treemap_rev,
+            self.caches.disk_rows_rev,
         ];
         if std::mem::replace(&mut self.names_rev, rev) == rev {
             return;
@@ -969,12 +1419,18 @@ impl Rastro {
             .chain(found)
             .flat_map(|f| f.preview.iter().map(|e| e.name.as_str()).chain(f.path.to_str()));
         let files = d.result.iter().flat_map(|s| &s.files).map(|f| &f.path);
+        let disk_names = d.disk_tree.iter().flat_map(|t| {
+            let tiles = self.caches.treemap_tiles.iter().filter_map(|tile| tile.node_id);
+            let rows = self.caches.disk_rows.iter().map(|row| row.id);
+            tiles.chain(rows).map(|id| t.node_name(id))
+        });
         let names = apps
             .chain(history)
             .chain(groups.map(|g| &g.display_name))
             .chain(files)
             .map(String::as_str);
-        self.east_asian_fonts.ensure(ctx, names.chain(folders));
+        self.east_asian_fonts
+            .ensure(ctx, names.chain(folders).chain(disk_names));
     }
 
     fn latest_baseline(&self, program: &Program) -> Option<InventorySummary> {
@@ -1425,7 +1881,7 @@ impl Rastro {
                 cleanup::prepare_file(path, None, &[])
                     .and_then(|plan| cleanup::recycle_file(&plan, &[]))
             };
-            let md_path = pending.json_path.with_extension("md");
+            let md_path = audit::report_md_path(&pending.json_path);
             let result = recycle(&pending.json_path).and_then(|()| {
                 if md_path.is_file() {
                     recycle(&md_path)
@@ -1443,8 +1899,19 @@ impl Rastro {
     fn process_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Programs(apps) => {
+                Event::Programs(mut apps) => {
                     self.data.apps_loading = false;
+                    // What the Windows Installer already told stays until it is asked again.
+                    for app in apps.iter_mut().filter(|a| a.location.is_empty() || a.drive.is_empty()) {
+                        if let Some(old) = self.data.apps.iter().find(|o| o.key == app.key) {
+                            if app.location.is_empty() && Path::new(&old.location).is_dir() {
+                                app.location.clone_from(&old.location);
+                            }
+                            if app.drive.is_empty() {
+                                app.drive.clone_from(&old.drive);
+                            }
+                        }
+                    }
                     let current =
                         |p: &Program| apps.iter().find(|a| !a.stale && audit::same_program(a, p));
                     // An update may have changed the name, which includes the version.
@@ -1500,6 +1967,145 @@ impl Rastro {
                         self.data.program_sizes.insert(folder, size);
                     } else {
                         self.data.program_sizes_rev += 1;
+                        self.initial_sizes_done = true;
+                        self.maybe_start_disk_preload(ctx);
+                    }
+                }
+                Event::MsiEnriched(job_id, items) => {
+                    if job_id != self.sizes_job_id {
+                        continue;
+                    }
+                    let mut changed = false;
+                    for item in items {
+                        for app in self.data.apps.iter_mut().filter(|a| a.key == item.key) {
+                            if app.location.is_empty() && !item.location.is_empty() {
+                                app.location = item.location.clone();
+                                changed = true;
+                            }
+                            if app.drive.is_empty() && !item.drive.is_empty() {
+                                app.drive = item.drive.clone();
+                                changed = true;
+                            }
+                        }
+                        if let Some(sel) = &mut self.data.selected_program
+                            && sel.key == item.key
+                        {
+                            if sel.location.is_empty() && !item.location.is_empty() {
+                                sel.location = item.location.clone();
+                            }
+                            if sel.drive.is_empty() && !item.drive.is_empty() {
+                                sel.drive = item.drive.clone();
+                            }
+                        }
+                    }
+                    if changed {
+                        self.data.apps_rev += 1;
+                    }
+                }
+                Event::DrivesLoaded(drives) => {
+                    self.data.disk_drives = drives;
+                    self.maybe_start_disk_preload(ctx);
+                }
+                Event::DiskFolderPicked(picked) => {
+                    if let Some(path) = picked {
+                        self.start_disk_scan(path, false, ctx);
+                    }
+                }
+                Event::DiskScanProgress(job_id, prog) => {
+                    if job_id == self.disk_job_id {
+                        self.data.disk_scan_progress = Some(prog);
+                    }
+                }
+                Event::DiskScanFinished(job_id, answer) => {
+                    if job_id != self.disk_job_id {
+                        continue;
+                    }
+                    let was_background = self.data.disk_scan_background;
+                    self.data.disk_scan_busy = false;
+                    self.data.disk_scan_background = false;
+                    self.data.disk_scan_progress = None;
+                    match answer {
+                        Ok(mut tree) => {
+                            for path in self.recycled_during_disk_scan.drain(..) {
+                                if !path.exists()
+                                    && let Some(id) = tree.find_path(&path)
+                                {
+                                    tree.detach_node(id);
+                                }
+                            }
+                            let bytes = tree.node(0).map_or(0, |n| n.bytes);
+                            let files = tree.node(0).map_or(0, |n| n.files as usize);
+                            let secs = format!("{:.1} s", tree.elapsed_ms as f64 / 1000.0).replace('.', ",");
+                            let key = disk_cache_key(&tree.root_path);
+                            if was_background
+                                && self
+                                    .data
+                                    .disk_tree
+                                    .as_ref()
+                                    .is_some_and(|t| disk_cache_key(&t.root_path) != key)
+                            {
+                                // User already has another drive on screen: cache silently.
+                                let root = tree.root_path.display();
+                                if self.data.status == format!("Mapeando {root}…") {
+                                    self.data.status = format!("Mapa de {root} pronto");
+                                }
+                                self.data.disk_cache_tick += 1;
+                                self.data.disk_cache.insert(
+                                    key,
+                                    CachedDisk {
+                                        tree: Arc::new(tree),
+                                        place: DiskPlace::default(),
+                                        filter: String::new(),
+                                        last_used: self.data.disk_cache_tick,
+                                    },
+                                );
+                                self.trim_disk_cache();
+                            } else {
+                                if !was_background {
+                                    self.data.status = format!(
+                                        "Mapa pronto: {} em {} ({secs})",
+                                        audit::bytes(bytes),
+                                        count_of(files, "arquivo", "arquivos"),
+                                    );
+                                }
+                                if self
+                                    .data
+                                    .disk_tree
+                                    .as_ref()
+                                    .is_some_and(|t| disk_cache_key(&t.root_path) != key)
+                                {
+                                    self.stash_active_disk();
+                                }
+                                self.data.disk_cache.remove(&key);
+                                // Reading the same drive again keeps the user in the same folder.
+                                let old = self.data.disk_tree.take();
+                                let same_folder = self.data.disk_place.follow(|id| {
+                                    let old = old.as_ref()?;
+                                    let is_dir = old.node(id)?.is_dir();
+                                    tree.find_path(&old.full_path(id))
+                                        .filter(|&id| tree.node(id).is_some_and(|n| n.is_dir() == is_dir))
+                                });
+                                if !same_folder {
+                                    self.inputs.disk_filter.clear();
+                                }
+                                self.data.disk_tree = Some(Arc::new(tree));
+                                self.data.disk_rev += 1;
+                            }
+                            if !was_background {
+                                self.refresh_drives(ctx);
+                            }
+                            self.start_next_preload(ctx);
+                        }
+                        Err(e) => {
+                            if !was_background {
+                                self.data.status = "Análise de disco interrompida".into();
+                                if !e.to_lowercase().contains("cancelada") {
+                                    self.data.error = Some(e.clone());
+                                    self.show_toast(e, true, None);
+                                }
+                            }
+                            self.start_next_preload(ctx);
+                        }
                     }
                 }
                 Event::History { list, announce } => {
@@ -1573,6 +2179,8 @@ impl Rastro {
                             }
                         }
                     }
+                    self.initial_orphans_done = true;
+                    self.maybe_start_disk_preload(ctx);
                 }
                 Event::NameSearchFinished(job_id, answer) => {
                     if job_id != self.scan_job_id {
@@ -1747,6 +2355,31 @@ impl Rastro {
                         self.data.selected_name_files.remove(path);
                         self.data.selected_snapshot_roots.remove(path);
                         self.data.selected_snapshot_files.remove(path);
+                        // Prune from active Disk Map tree and any cached disk trees in place.
+                        if self.data.disk_scan_busy {
+                            self.recycled_during_disk_scan.push(path.clone());
+                        }
+                        if let Some(tree) = self.data.disk_tree.as_mut()
+                            && let Some(nid) = tree.find_path(path)
+                            && Arc::make_mut(tree).detach_node(nid)
+                        {
+                            self.data
+                                .disk_place
+                                .follow(|id| tree.is_attached(id).then_some(id));
+                            self.data.disk_rev += 1;
+                        }
+                        for cached in self.data.disk_cache.values_mut() {
+                            if cached.tree.find_path(path).is_some() {
+                                let tree = Arc::make_mut(&mut cached.tree);
+                                if let Some(nid) = tree.find_path(path)
+                                    && tree.detach_node(nid)
+                                {
+                                    cached
+                                        .place
+                                        .follow(|id| tree.is_attached(id).then_some(id));
+                                }
+                            }
+                        }
                     }
 
                     if recycled_count > 0 {
@@ -1754,6 +2387,7 @@ impl Rastro {
                         self.data.result_rev += 1;
                         self.data.name_search_rev += 1;
                         self.data.selected_file = None;
+                        self.refresh_drives(ctx);
                     }
 
                     if summary.failed.is_empty() && recycled_count > 0 {
@@ -1833,6 +2467,11 @@ impl Rastro {
                 UiAction::SwitchTab(tab) => {
                     self.data.tab = tab;
                     self.data.error = None;
+                    if tab == Tab::DiskMap && !self.data.disk_scan_busy {
+                        self.refresh_drives(ctx);
+                    } else if tab == Tab::Uninstall {
+                        self.refresh_programs(ctx);
+                    }
                 }
                 UiAction::ToggleTheme => {
                     self.data.theme_mode = match self.data.theme_mode {
@@ -1840,8 +2479,16 @@ impl Rastro {
                         ThemeMode::Light => ThemeMode::Dark,
                     };
                     self.palette = apply_theme(ctx, self.data.theme_mode);
-                    if let Err(e) = save_theme(&self.data.dados, self.data.theme_mode) {
-                        self.show_toast(format!("Não foi possível salvar o tema: {e}"), true, None);
+                    if let Err(e) = save_preferences(
+                        &self.data.dados,
+                        self.data.theme_mode,
+                        self.data.auto_scan_disks,
+                    ) {
+                        self.show_toast(
+                            format!("Não foi possível salvar as preferências: {e}"),
+                            true,
+                            None,
+                        );
                     }
                 }
                 UiAction::StartOrphanScan => self.start_orphan_scan(ctx),
@@ -2194,6 +2841,60 @@ impl Rastro {
                         }
                     }
                 }
+                UiAction::SelectDisk(path) => self.select_or_scan_disk(path, ctx),
+                UiAction::ScanDisk(path) => self.start_disk_scan(path, false, ctx),
+                UiAction::CancelDiskScan => {
+                    self.disk_preload_queue.clear();
+                    self.disk_cancel.store(true, Ordering::Relaxed);
+                    self.data.status = "Cancelando análise de disco…".into();
+                }
+                UiAction::PickDiskFolder => {
+                    self.run(ctx, |_| Event::DiskFolderPicked(disk_map::pick_folder()));
+                }
+                UiAction::ToggleAutoScanDisks => {
+                    self.data.auto_scan_disks = !self.data.auto_scan_disks;
+                    if let Err(e) = save_preferences(
+                        &self.data.dados,
+                        self.data.theme_mode,
+                        self.data.auto_scan_disks,
+                    ) {
+                        self.show_toast(
+                            format!("Não foi possível salvar as preferências: {e}"),
+                            true,
+                            None,
+                        );
+                    }
+                    if self.data.auto_scan_disks {
+                        self.queue_fixed_drives_preload(ctx);
+                    } else {
+                        self.disk_preload_queue.clear();
+                        if self.data.disk_scan_busy && self.data.disk_scan_background {
+                            self.disk_cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                UiAction::DiskNavigate(nid) => {
+                    if let Some(tree) = &self.data.disk_tree
+                        && tree.node(nid).is_some_and(disk_map::DiskNode::is_dir)
+                    {
+                        self.data.disk_place.open(nid);
+                        self.inputs.disk_filter.clear();
+                        self.data.disk_rev += 1;
+                    }
+                }
+                UiAction::DiskBack => {
+                    if self.data.disk_place.go_back() {
+                        self.inputs.disk_filter.clear();
+                        self.data.disk_rev += 1;
+                    }
+                }
+                UiAction::DiskSelect(nid) => {
+                    self.data.disk_place.selected = nid;
+                }
+                UiAction::DiskToggle(nid) => {
+                    self.data.disk_place.toggle(nid);
+                    self.data.disk_list_rev += 1;
+                }
                 UiAction::ShowToast(msg, is_err) => self.show_toast(msg, is_err, None),
                 UiAction::DismissToast => self.data.toast = None,
             }
@@ -2201,10 +2902,7 @@ impl Rastro {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<UiAction>) {
-        let modal_open = self.data.confirmation.is_some()
-            || self.data.show_ignored_modal
-            || self.data.show_stale_modal
-            || self.data.pending_inventory_delete.is_some();
+        let modal_open = self.data.modal_open();
 
         ctx.input(|i| {
             if i.key_pressed(egui::Key::Escape) {
@@ -2218,6 +2916,8 @@ impl Rastro {
                     actions.push(UiAction::CloseIgnoredModal);
                 } else if self.data.toast.is_some() {
                     actions.push(UiAction::DismissToast);
+                } else if self.data.tab == Tab::DiskMap {
+                    actions.push(UiAction::DiskSelect(None));
                 }
             }
             if !modal_open && i.modifiers.ctrl && i.key_pressed(egui::Key::F) {
@@ -2233,6 +2933,15 @@ impl Rastro {
                         OrphansSubmode::NameSearch => {}
                     },
                     Tab::Uninstall => actions.push(UiAction::RefreshPrograms),
+                    Tab::DiskMap => {
+                        if !self.data.disk_scan_busy || self.data.disk_scan_background {
+                            if let Some(root) = self.data.disk_tree.as_ref().map(|t| t.root_path.clone()) {
+                                actions.push(UiAction::ScanDisk(root));
+                            } else {
+                                self.refresh_drives(ctx);
+                            }
+                        }
+                    }
                     Tab::History => actions.push(UiAction::ReloadHistory),
                 }
             }
@@ -2311,6 +3020,19 @@ impl Rastro {
                 if nav_rail_item(
                     ui,
                     p,
+                    Icon::HardDrive,
+                    "Disco",
+                    None,
+                    self.data.tab == Tab::DiskMap,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::SwitchTab(Tab::DiskMap));
+                }
+                ui.add_space(2.0);
+                if nav_rail_item(
+                    ui,
+                    p,
                     Icon::History,
                     "Histórico",
                     history_count,
@@ -2369,7 +3091,7 @@ impl Rastro {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if busy {
+                    if busy || (self.data.disk_scan_busy && !self.data.disk_scan_background) {
                         ui.add(egui::Spinner::new().size(13.0).color(p.accent));
                     } else {
                         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
@@ -2390,8 +3112,7 @@ impl Rastro {
                     );
                     if busy
                         && !self.data.cleanup_busy
-                        && components::secondary_button(ui, p, Some(Icon::Close), "Cancelar", true)
-                            .clicked()
+                        && components::small_button(ui, p, "Cancelar").clicked()
                     {
                         actions.push(UiAction::CancelScan);
                     }
@@ -2421,7 +3142,12 @@ impl eframe::App for Rastro {
         let mut actions = Vec::new();
 
         self.handle_shortcuts(ctx, &mut actions);
+        let rows_rev = self.caches.disk_rows_rev;
         self.caches.refresh(&self.data, &self.inputs);
+        if self.caches.disk_rows_rev != rows_rev {
+            // Names now in the list may need a font that is not loaded yet.
+            ctx.request_repaint();
+        }
 
         self.render_nav_rail(ctx, &mut actions);
         self.render_status_bar(ctx, &mut actions);
@@ -2446,6 +3172,14 @@ impl eframe::App for Rastro {
                     &self.data,
                     &mut self.inputs,
                     &self.caches,
+                    &self.palette,
+                    &mut actions,
+                ),
+                Tab::DiskMap => disk_map_view::render(
+                    ui,
+                    &self.data,
+                    &mut self.inputs,
+                    &mut self.caches,
                     &self.palette,
                     &mut actions,
                 ),
@@ -2498,7 +3232,11 @@ impl eframe::App for Rastro {
             }
         }
 
-        if self.data.busy() || self.data.apps_loading {
+        let show_disk_progress = self.data.disk_scan_busy
+            && (!self.data.disk_scan_background || self.data.tab == Tab::DiskMap);
+        self.disk_progress_visible
+            .store(show_disk_progress, Ordering::Relaxed);
+        if self.data.busy() || self.data.apps_loading || show_disk_progress {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
     }
@@ -2523,6 +3261,7 @@ mod tests {
         let theme = |tema: Option<&str>| {
             Preferences {
                 tema: tema.map(Into::into),
+                ..Default::default()
             }
             .theme()
         };
@@ -2530,5 +3269,8 @@ mod tests {
         assert_eq!(theme(Some("escuro")), ThemeMode::Dark);
         assert_eq!(theme(Some("roxo")), windows_theme());
         assert_eq!(theme(None), windows_theme());
+        // Legacy preferencias.json without `mapear_discos_ao_abrir` defaults to true.
+        let legacy: Preferences = serde_json::from_str(r#"{"tema":"escuro"}"#).unwrap();
+        assert!(legacy.mapear_discos_ao_abrir);
     }
 }

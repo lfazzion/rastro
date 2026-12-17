@@ -382,6 +382,10 @@ fn render_steps(
         .result
         .as_ref()
         .is_some_and(|r| r.phase == "Depois" && r.program.key == program.key);
+    let epic_uninstaller = data.apps.iter().any(|a| {
+        audit::same_program(a, program)
+            && a.uninstall_string.starts_with("com.epicgames.launcher://")
+    });
     let has_uninstaller = data.apps.iter().any(|a| {
         audit::same_program(a, program) && !a.uninstall_string.is_empty()
     });
@@ -401,6 +405,8 @@ fn render_steps(
                     "Aguardando o desinstalador…"
                 } else if data.uninstall_queued {
                     "Abre ao fim da análise"
+                } else if epic_uninstaller {
+                    "Abre a biblioteca da Epic Games"
                 } else if has_uninstaller {
                     "Abre o desinstalador oficial"
                 } else {
@@ -663,7 +669,7 @@ fn render_result_header(
             actions.push(UiAction::ContinueComparisonFromHistory(idx));
         }
         if secondary_button(ui, p, Some(Icon::File), "Abrir relatório", true).clicked() {
-            actions.push(UiAction::OpenPath(path.with_extension("md")));
+            actions.push(UiAction::OpenPath(audit::report_md_path(path)));
         }
         if let Some(idx) = saved.filter(|_| in_history)
             && danger_button(

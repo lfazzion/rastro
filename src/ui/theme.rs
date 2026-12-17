@@ -145,37 +145,79 @@ fn segoe(bytes: Vec<u8>) -> Arc<FontData> {
     font.into()
 }
 
+fn load_first_font(
+    fonts_dir: &std::path::Path,
+    candidates: &[(&str, &str, bool)],
+) -> Option<(String, Arc<FontData>)> {
+    for &(file, key, raise_segoe) in candidates {
+        if let Ok(bytes) = std::fs::read(fonts_dir.join(file)) {
+            let data = if raise_segoe {
+                segoe(bytes)
+            } else {
+                FontData::from_owned(bytes).into()
+            };
+            return Some((key.to_owned(), data));
+        }
+    }
+    None
+}
+
+/// Last resort for a Windows without its usual fonts: egui cannot start without any.
+fn any_font(fonts_dir: &std::path::Path) -> Option<(String, Arc<FontData>)> {
+    let found = std::fs::read_dir(fonts_dir).ok()?.flatten().find_map(|entry| {
+        let path = entry.path();
+        let usable = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ttf"));
+        usable.then(|| std::fs::read(path).ok()).flatten()
+    })?;
+    Some(("any_regular".into(), FontData::from_owned(found).into()))
+}
+
 /// Loads native Windows Segoe UI, Segoe UI Semibold, and Consolas directly from `%WINDIR%\Fonts`
-/// with graceful fallback to egui's bundled fonts so text looks native.
+/// with resilient Windows system font fallbacks (no bundled `default_fonts` bloat in the binary).
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let fonts_dir = fonts_dir();
 
-    let mut has_regular = false;
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
-        fonts
-            .font_data
-            .insert("segoe_regular".into(), segoe(bytes));
-        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-            prop.insert(0, "segoe_regular".into());
+    let mut prop_stack = Vec::new();
+    if let Some((key, data)) = load_first_font(
+        &fonts_dir,
+        &[
+            ("segoeui.ttf", "segoe_regular", true),
+            ("arial.ttf", "arial_regular", false),
+            ("tahoma.ttf", "tahoma_regular", false),
+            ("verdana.ttf", "verdana_regular", false),
+            ("calibri.ttf", "calibri_regular", false),
+        ],
+    )
+    .or_else(|| any_font(&fonts_dir))
+    {
+        fonts.font_data.insert(key.clone(), data);
+        prop_stack.push(key);
+    }
+    if let Some(existing) = fonts.families.get_mut(&FontFamily::Proportional) {
+        for name in prop_stack.iter().rev() {
+            if !existing.contains(name) {
+                existing.insert(0, name.clone());
+            }
         }
-        has_regular = true;
+    } else {
+        fonts
+            .families
+            .insert(FontFamily::Proportional, prop_stack.clone());
     }
 
     let mut semibold_stack = Vec::new();
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("seguisb.ttf")) {
-        fonts
-            .font_data
-            .insert("segoe_semibold".into(), segoe(bytes));
-        semibold_stack.push("segoe_semibold".into());
-    } else if let Ok(bytes) = std::fs::read(fonts_dir.join("segoeuib.ttf")) {
-        fonts
-            .font_data
-            .insert("segoe_bold".into(), segoe(bytes));
-        semibold_stack.push("segoe_bold".into());
-    }
-    if has_regular {
-        semibold_stack.push("segoe_regular".into());
+    if let Some((key, data)) = load_first_font(
+        &fonts_dir,
+        &[
+            ("seguisb.ttf", "segoe_semibold", true),
+            ("segoeuib.ttf", "segoe_bold", true),
+            ("arialbd.ttf", "arial_bold", false),
+            ("tahomabd.ttf", "tahoma_bold", false),
+        ],
+    ) {
+        fonts.font_data.insert(key.clone(), data);
+        semibold_stack.push(key);
     }
     if let Some(default_prop) = fonts.families.get(&FontFamily::Proportional) {
         for name in default_prop {
@@ -188,13 +230,33 @@ pub fn configure_fonts(ctx: &egui::Context) {
         .families
         .insert(FontFamily::Name("semibold".into()), semibold_stack);
 
-    if let Ok(bytes) = std::fs::read(fonts_dir.join("consola.ttf")) {
-        fonts
-            .font_data
-            .insert("consolas".into(), FontData::from_owned(bytes).into());
-        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
-            mono.insert(0, "consolas".into());
+    let mut mono_stack = Vec::new();
+    if let Some((key, data)) = load_first_font(
+        &fonts_dir,
+        &[
+            ("consola.ttf", "consolas", false),
+            ("lucon.ttf", "lucida_console", false),
+            ("cour.ttf", "courier_new", false),
+        ],
+    ) {
+        fonts.font_data.insert(key.clone(), data);
+        mono_stack.push(key);
+    }
+    if let Some(default_prop) = fonts.families.get(&FontFamily::Proportional) {
+        for name in default_prop {
+            if !mono_stack.contains(name) {
+                mono_stack.push(name.clone());
+            }
         }
+    }
+    if let Some(existing) = fonts.families.get_mut(&FontFamily::Monospace) {
+        for name in mono_stack.iter().rev() {
+            if !existing.contains(name) {
+                existing.insert(0, name.clone());
+            }
+        }
+    } else {
+        fonts.families.insert(FontFamily::Monospace, mono_stack);
     }
 
     ctx.set_fonts(fonts);
@@ -407,5 +469,47 @@ mod tests {
                 assert!(ratio >= 4.5, "{mode:?} {fg:?} on {bg:?}: {ratio:.2}");
             }
         }
+    }
+
+    #[test]
+    fn configure_fonts_populates_all_windows_families() {
+        let dir = fonts_dir();
+        assert!(
+            load_first_font(
+                &dir,
+                &[
+                    ("segoeui.ttf", "segoe_regular", true),
+                    ("arial.ttf", "arial_regular", false),
+                    ("tahoma.ttf", "tahoma_regular", false),
+                ],
+            )
+            .is_some(),
+            "Windows system proportional font must exist"
+        );
+        assert!(
+            load_first_font(
+                &dir,
+                &[
+                    ("consola.ttf", "consolas", false),
+                    ("lucon.ttf", "lucida_console", false),
+                    ("cour.ttf", "courier_new", false),
+                ],
+            )
+            .is_some(),
+            "Windows system monospace font must exist"
+        );
+        assert!(any_font(&dir).is_some());
+
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.fonts_mut(|fonts| {
+            for font in [font_body(13.0), font_semibold(13.0), font_mono(13.0)] {
+                assert!(
+                    fonts.has_glyphs(&font, "ÁÇÃÕÉÍÚáçãõéíúº·…–—›≈<+%\u{201c}\u{201d}"),
+                    "{font:?}"
+                );
+            }
+        });
     }
 }
