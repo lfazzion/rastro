@@ -676,7 +676,7 @@ fn read_stdin_paths() -> Result<Vec<PathBuf>, CliError> {
 /// console's code page, which Windows PowerShell 5.1 and `cmd` use.
 fn decode_piped(bytes: &[u8]) -> String {
     use windows::Win32::{
-        Globalization::{GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar},
+        Globalization::{GetACP, GetOEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar},
         System::Console::GetConsoleCP,
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
@@ -687,10 +687,13 @@ fn decode_piped(bytes: &[u8]) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();
     }
-    let code_page = match unsafe { GetConsoleCP() } {
-        0 => unsafe { GetOEMCP() },
-        cp => cp,
-    };
+    // UTF-8 was just tried: a console set to it (`chcp 65001`) says nothing about these bytes, so
+    // the system's own code pages, and in the end Windows-1252, which reads every byte.
+    const UTF8: u32 = 65_001;
+    let code_page = [unsafe { GetConsoleCP() }, unsafe { GetOEMCP() }, unsafe { GetACP() }]
+        .into_iter()
+        .find(|&cp| cp != 0 && cp != UTF8)
+        .unwrap_or(1_252);
     let flags = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
     let len = unsafe { MultiByteToWideChar(code_page, flags, bytes, None) };
     if len <= 0 {
