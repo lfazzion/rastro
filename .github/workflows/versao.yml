@@ -1,4 +1,4 @@
-# Ao enviar uma tag como v0.1.0, cria um rascunho de versão com o programa pronto para baixar.
+# Ao enviar uma tag como v0.3.0, publica a versão com o programa pronto para baixar e as notas do CHANGELOG.md.
 name: Versão
 
 on:
@@ -28,7 +28,16 @@ jobs:
           Compress-Archive pacote\* Rastro-windows-x64.zip
           $hash = (Get-FileHash Rastro-windows-x64.zip).Hash
           "$hash  Rastro-windows-x64.zip" | Out-File Rastro-windows-x64.zip.sha256 -Encoding ascii
-      - name: Criar rascunho
+      - name: Publicar
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME Rastro-windows-x64.zip Rastro-windows-x64.zip.sha256 --draft --title "Rastro $env:GITHUB_REF_NAME" --notes "Veja CHANGELOG.md."
+        run: |
+          # As notas são a seção desta versão no CHANGELOG.md.
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $section = ((Get-Content CHANGELOG.md -Raw -Encoding utf8) -split '(?m)^## ') |
+            Where-Object { $_.StartsWith("$version") } | Select-Object -First 1
+          if (-not $section) { throw "CHANGELOG.md não tem a seção $version" }
+          $notes = ($section.Substring($version.Length)).Trim()
+          $notes += "`n`nBaixe **Rastro-windows-x64.zip**, extraia e abra Rastro.exe. Windows 10 ou 11, 64 bits, sem instalador.`nPágina: https://lfazzion.github.io/rastro/"
+          Set-Content notas.md $notes -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME Rastro-windows-x64.zip Rastro-windows-x64.zip.sha256 --title "Rastro $version" --notes-file notas.md --latest

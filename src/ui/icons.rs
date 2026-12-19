@@ -12,7 +12,7 @@ pub enum Icon {
     FolderOpen,
     EyeOff,
     Copy,
-    Key,
+    Registry,
     ShieldCheck,
     AlertTriangle,
     Save,
@@ -32,6 +32,8 @@ pub enum Icon {
     ChevronRight,
     ChevronDown,
     More,
+    Settings,
+    Map,
 }
 
 /// Icon shown in the title bar and in the taskbar.
@@ -245,10 +247,36 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             frame(0.35, 0.35, 0.92, 0.92, 0.12);
             poly(&[(0.22, 0.65), (0.08, 0.65), (0.08, 0.08), (0.65, 0.08), (0.65, 0.22)]);
         }
-        Icon::Key => {
-            ring(0.29, 0.69, 0.21);
-            poly(&[(0.44, 0.54), (0.90, 0.10)]);
-            poly(&[(0.73, 0.26), (0.88, 0.41)]);
+        Icon::Registry => {
+            // Stacked cubes, like the Registry Editor's own icon. The tops are tinted so each
+            // block reads as a cube even where there is no room for every edge.
+            let r = 0.215_f32;
+            let half_width = r * 0.866;
+            let top_face = color.gamma_multiply(0.34);
+            let edge = Stroke::new(width * 0.92, color);
+            let all_edges = s * ppp >= 18.0;
+            for (cx, cy) in [
+                (0.5, 0.339),
+                (0.5 - half_width, 0.339 + 1.5 * r),
+                (0.5 + half_width, 0.339 + 1.5 * r),
+            ] {
+                let corner = |k: usize| {
+                    let (sin, cos) = (-90.0_f32 + 60.0 * k as f32).to_radians().sin_cos();
+                    pt(cx + r * cos, cy + r * sin)
+                };
+                let center = pt(cx, cy);
+                painter.add(egui::Shape::convex_polygon(
+                    vec![corner(0), corner(1), center, corner(5)],
+                    top_face,
+                    Stroke::NONE,
+                ));
+                painter.add(egui::Shape::closed_line((0..6).map(corner).collect(), edge));
+                painter.line_segment([center, corner(3)], edge);
+                if all_edges {
+                    painter.line_segment([center, corner(1)], edge);
+                    painter.line_segment([center, corner(5)], edge);
+                }
+            }
         }
         Icon::ShieldCheck => {
             poly(&[
@@ -338,6 +366,33 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             for x in [0.18, 0.50, 0.82] {
                 dot(x, 0.50, width * 0.8);
             }
+        }
+        Icon::Settings => {
+            // One outline for the eight teeth and the rim, so the joins stay clean, and a hub.
+            let (outer, inner) = (0.46_f32, 0.335_f32);
+            let mut outline = Vec::with_capacity(8 * 5);
+            for tooth in 0..8 {
+                let a = tooth as f32 * 45.0 - 90.0;
+                for (radius, angle) in [
+                    (inner, a - 12.5),
+                    (outer, a - 7.0),
+                    (outer, a + 7.0),
+                    (inner, a + 12.5),
+                    (inner, a + 22.5),
+                ] {
+                    let (sin, cos) = angle.to_radians().sin_cos();
+                    outline.push(pt(0.5 + radius * cos, 0.5 + radius * sin));
+                }
+            }
+            painter.add(egui::Shape::closed_line(outline, stroke));
+            ring(0.50, 0.50, 0.135);
+        }
+        Icon::Map => {
+            // A small treemap: the disk map's own shape.
+            frame(0.10, 0.14, 0.90, 0.86, 0.14);
+            poly(&[(0.54, 0.14), (0.54, 0.86)]);
+            poly(&[(0.10, 0.58), (0.54, 0.58)]);
+            poly(&[(0.54, 0.44), (0.90, 0.44)]);
         }
         Icon::ArrowUp => {
             poly(&[(0.50, 0.86), (0.50, 0.16)]);

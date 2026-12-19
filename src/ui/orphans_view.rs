@@ -6,9 +6,10 @@ use crate::{
         OrphansSubmode, UiAction, UiInputs, ViewCaches,
         components::{
             LIST_ROW_HEIGHT, ListRow, baseline_pair, checkbox, danger_button, drive_badge, dropdown, elided,
-            empty_state, filter_pill, hrow, icon_button, location_badge, path_row,
+            disclosure_icon, empty_state, filter_pill, hrow, icon_button, location_badge, path_row,
             primary_button, registry_rows, search_input, secondary_button, segmented_tabs,
-            semantic_badge, split_widths, storage_bar, vertical_split_divider, virtual_rows,
+            semantic_badge, small_button, split_widths, storage_bar, vertical_split_divider,
+            virtual_rows,
         },
         count_of,
         icons::{Icon, draw_icon},
@@ -141,7 +142,7 @@ fn render_auto_scan(
         ui.allocate_ui_with_layout(
             Vec2::new(detail_w, height),
             egui::Layout::top_down(egui::Align::LEFT),
-            |ui| render_group_details(ui, data, report, p, actions),
+            |ui| render_group_details(ui, data, report, caches, p, actions),
         );
     });
 }
@@ -205,7 +206,7 @@ fn render_summary(
                     && secondary_button(
                         ui,
                         p,
-                        Some(Icon::Key),
+                        Some(Icon::Registry),
                         &count_of(
                             report.stale_programs.len(),
                             "cadastro órfão",
@@ -257,7 +258,11 @@ fn batch_buttons(
     clear: UiAction,
     specs: impl FnOnce() -> Vec<CleanupItemSpec>,
 ) {
-    let label = format!("Enviar {count} à Lixeira ({})", audit::bytes(bytes));
+    let label = if data.permanent_delete {
+        format!("Excluir {count} ({})", audit::bytes(bytes))
+    } else {
+        format!("Enviar {count} à Lixeira ({})", audit::bytes(bytes))
+    };
     if danger_button(ui, p, Some(Icon::Trash), &label, data.can_clean(), true).clicked() {
         actions.push(UiAction::PrepareCleanup(specs()));
     }
@@ -343,7 +348,7 @@ fn render_group_list(
         f32::INFINITY,
         |ui, pos| {
             if let Some(group) = report.groups.get(caches.orphan_indices[pos]) {
-                render_group_row(ui, group, data, p, actions);
+                render_group_row(ui, group, data, caches, p, actions);
             }
         },
     );
@@ -368,6 +373,7 @@ fn render_group_row(
     ui: &mut egui::Ui,
     group: &OrphanGroup,
     data: &AppData,
+    caches: &ViewCaches,
     p: &Palette,
     actions: &mut Vec<UiAction>,
 ) {
@@ -383,6 +389,20 @@ fn render_group_row(
         folders => format!("{} pastas", folders.len()),
     };
     let checked = all_selected(data, group);
+    let reg_linked = caches
+        .correlation
+        .orphan_to_reg_count
+        .get(&group.key)
+        .copied()
+        .unwrap_or(0);
+    let meta = if reg_linked > 0 {
+        format!(
+            "{place}  ·  {}  ·  +{reg_linked} reg.",
+            audit::format_age(group.last_modified)
+        )
+    } else {
+        format!("{place}  ·  {}", audit::format_age(group.last_modified))
+    };
 
     let response = ListRow {
         title: &group.display_name,
@@ -392,7 +412,7 @@ fn render_group_row(
         )),
         badge: (group.confidence == Confidence::Review)
             .then_some(("Revisar", p.warn, p.warn_soft)),
-        meta: format!("{place}  ·  {}", audit::format_age(group.last_modified)),
+        meta,
         meta_is_path: false,
         meta_right: Some(drives.join(" ")),
         checked: Some(checked),
@@ -410,6 +430,7 @@ fn render_group_details(
     ui: &mut egui::Ui,
     data: &AppData,
     report: &OrphanReport,
+    caches: &ViewCaches,
     p: &Palette,
     actions: &mut Vec<UiAction>,
 ) {
@@ -457,9 +478,16 @@ fn render_group_details(
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let label = match group.folders.len() {
-                    1 => "Enviar à Lixeira".to_owned(),
-                    n => format!("Enviar {n} pastas à Lixeira"),
+                let label = if data.permanent_delete {
+                    match group.folders.len() {
+                        1 => "Excluir pasta".to_owned(),
+                        n => format!("Excluir {n} pastas"),
+                    }
+                } else {
+                    match group.folders.len() {
+                        1 => "Enviar à Lixeira".to_owned(),
+                        n => format!("Enviar {n} pastas à Lixeira"),
+                    }
                 };
                 if danger_button(ui, p, Some(Icon::Trash), &label, data.can_clean(), false)
                     .clicked()
@@ -479,6 +507,54 @@ fn render_group_details(
                     actions.push(UiAction::IgnoreOrphan(group.key.clone()));
                 }
             });
+
+            if let Some(&reg_count) = caches.correlation.orphan_to_reg_count.get(&group.key)
+                && reg_count > 0
+                && let Some(origin_key) = caches.correlation.orphan_to_reg_origin.get(&group.key)
+            {
+                ui.add_space(8.0);
+                egui::Frame::new()
+                    .fill(p.accent_soft)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        hrow(ui, 24.0, |ui| {
+                            draw_icon(ui, Icon::Registry, 14.0, p.accent);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if small_button(ui, p, "Ver no Registro").clicked() {
+                                        actions.push(UiAction::JumpToRegistryForOrigin(
+                                            origin_key.clone(),
+                                        ));
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            let msg = if reg_count == 1 {
+                                                "Também há 1 referência no Registro ligada a este programa.".to_owned()
+                                            } else {
+                                                format!(
+                                                    "Também há {} referências no Registro ligadas a este programa.",
+                                                    audit::thousands(reg_count)
+                                                )
+                                            };
+                                            let g = elided(
+                                                ui,
+                                                &msg,
+                                                font_body(12.5),
+                                                p.text_primary,
+                                                ui.available_width(),
+                                            );
+                                            ui.label(g).on_hover_text(msg);
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                    });
+            }
         });
 
         let several = group.folders.len() > 1;
@@ -493,6 +569,7 @@ fn render_group_details(
                     .font(font_body(12.0))
                     .color(p.text_muted),
             )
+            .icon(disclosure_icon)
             .show(ui, |ui| {
                 for issue in &report.issues {
                     ui.label(
@@ -507,11 +584,7 @@ fn render_group_details(
 }
 
 fn panel(p: &Palette, margin: egui::Margin) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(margin)
+    crate::ui::components::card(p, margin)
 }
 
 fn detail_scroll(ui: &mut egui::Ui, id: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
@@ -589,14 +662,13 @@ fn render_folder_card(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if selectable {
-                    if icon_button(
-                        ui,
-                        p,
-                        Icon::Trash,
-                        "Enviar só esta pasta à Lixeira",
-                        data.can_clean(),
-                    )
-                    .clicked()
+                    let tip = if data.permanent_delete {
+                        "Excluir só esta pasta"
+                    } else {
+                        "Enviar só esta pasta à Lixeira"
+                    };
+                    if icon_button(ui, p, Icon::Trash, tip, data.can_clean())
+                        .clicked()
                     {
                         actions.push(UiAction::PrepareCleanup(vec![
                             CleanupItemSpec::OrphanFolder(folder.path.clone()),
@@ -638,12 +710,9 @@ fn render_preview(ui: &mut egui::Ui, folder: &OrphanFolder, p: &Palette) {
             .font(font_body(12.0))
             .color(p.text_muted),
     );
-    let largest = folder
-        .preview
-        .iter()
-        .map(|e| e.bytes)
-        .max()
-        .unwrap_or(0)
+    let total = folder
+        .bytes
+        .max(folder.preview.iter().map(|e| e.bytes).sum::<u64>())
         .max(1);
     ui.spacing_mut().item_spacing.y = 4.0;
     for item in &folder.preview {
@@ -667,11 +736,15 @@ fn render_preview(ui: &mut egui::Ui, folder: &OrphanFolder, p: &Palette) {
                         );
                     },
                 );
+                let share = (item.bytes as f64 / total as f64).clamp(0.0, 1.0) as f32;
+                let pct = (share * 100.0).round() as u32;
                 ui.allocate_ui_with_layout(
                     Vec2::new(90.0, 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| storage_bar(ui, p, item.bytes as f32 / largest as f32, color, 4.0),
-                );
+                    |ui| storage_bar(ui, p, share, color, 4.0),
+                )
+                .response
+                .on_hover_text(format!("{pct}% desta pasta"));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let suffix = if item.is_dir && item.files > 0 {
                         format!("   {}", count_of(item.files, "arquivo", "arquivos"))
@@ -761,8 +834,7 @@ fn render_name_search(
         NameSearchSection::Folders => render_name_folders(ui, data, result, inputs, p, actions),
         NameSearchSection::Files => render_name_files(ui, data, result, p, actions),
         NameSearchSection::Registry => {
-            let searched = inputs.name_search_registry;
-            render_name_registry(ui, result, searched, p, actions);
+            render_name_registry(ui, result, result.registry_searched, p, actions);
         }
     }
 }
@@ -973,7 +1045,11 @@ fn render_name_folder_details(
             ui,
             p,
             Some(Icon::Trash),
-            "Enviar à Lixeira",
+            if data.permanent_delete {
+                "Excluir pasta"
+            } else {
+                "Enviar à Lixeira"
+            },
             data.can_clean(),
             false,
         )
@@ -1027,7 +1103,11 @@ fn render_name_files(
                         ui,
                         p,
                         Icon::Trash,
-                        "Enviar à Lixeira",
+                        if data.permanent_delete {
+                            "Excluir arquivo"
+                        } else {
+                            "Enviar à Lixeira"
+                        },
                         data.can_clean(),
                     )
                     .clicked()
@@ -1081,13 +1161,13 @@ fn render_name_registry(
                 "Marque \"Incluir o Registro\" e busque de novo.",
             )
         };
-        empty_state(ui, p, Icon::Key, title, detail);
+        empty_state(ui, p, Icon::Registry, title, detail);
         return;
     }
     hrow(ui, 34.0, |ui| {
         ui.label(
-            RichText::new("Somente consulta: o Rastro nunca altera o Registro.")
-                .font(font_body(13.0))
+            RichText::new("Somente consulta: a busca por nome não altera o Registro. Para limpar referências mortas com backup, use a aba Registro.")
+                .font(font_body(12.5))
                 .color(p.text_secondary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1,6 +1,6 @@
 [package]
 name = "rastro"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 description = "Encontra e remove com segurança as sobras de programas desinstalados no Windows"
@@ -19,22 +19,40 @@ windows = { version = "0.62", features = [
     "ApplicationModel",
     "Management_Deployment",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [profile.release]
-opt-level = 2
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = true
 # The panic hook in main.rs shows the error; stopping there avoids continuing in a broken state.
 panic = "abort"
 
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+
+[features]
+# Example data for the screenshots of the page: `cargo build --release --features demo`.
+# Never in the published executable.
+demo = []

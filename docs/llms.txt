@@ -1,0 +1,75 @@
+# Rastro
+
+> Programa grátis e de código aberto (MIT) para Windows 10 e 11 que encontra as sobras de programas desinstalados (pastas, arquivos e entradas do Registro), mede o espaço em disco e envia para a Lixeira o que o usuário escolher. Um só `Rastro.exe`, sem instalador: sem argumentos abre a janela; com um comando responde no terminal, em texto curto ou JSON, pensado para scripts e agentes.
+>
+> English: free, open-source (MIT) Windows 10/11 tool that finds leftovers of uninstalled programs (folders, files, dead Registry entries), maps disk usage, finds duplicate files and sends what the user picks to the Recycle Bin. The same `Rastro.exe` has a command line with compact text or ASCII JSON output for scripts and AI agents. Interface and messages are in Brazilian Portuguese.
+
+- Download (zip com Rastro.exe): https://github.com/lfazzion/rastro/releases/latest/download/Rastro-windows-x64.zip
+- Página: https://lfazzion.github.io/rastro/
+- Código e problemas: https://github.com/lfazzion/rastro
+- Mudanças por versão: https://github.com/lfazzion/rastro/blob/main/CHANGELOG.md
+- Versão atual: 0.3.0. Requer Windows 10 ou 11, 64 bits. Não usa a internet.
+
+## Quando usar
+
+- Achar e remover restos de programas já desinstalados (AppData, ProgramData, Arquivos de Programas, atalhos quebrados).
+- Desinstalar um programa por completo: o Rastro anota os arquivos, abre o desinstalador oficial e depois lista o que ficou.
+- Ver o que ocupa espaço numa unidade ou pasta, achar arquivos duplicados e caches que podem ser limpos (Temp, shaders, npm, pip, navegadores).
+- Encontrar entradas do Registro que apontam para programas e arquivos que não existem mais, e limpá-las com backup.
+
+Para um agente, uma chamada ao Rastro substitui um script próprio de varredura: ele já sabe quais pastas pertencem a programas instalados, protege as do Windows, reaproveita mapas de disco salvos (respostas em menos de 1 s) e lê o disco cerca de 10 vezes mais rápido que `Get-ChildItem -Recurse`.
+
+## Comandos
+
+Nada é removido pelos comandos de consulta. Todos aceitam `--json` em qualquer posição e `--limite N` (0 = tudo).
+
+| Comando | O que responde |
+| --- | --- |
+| `Rastro.exe resumo` | Unidades, maiores programas e histórico, em uma chamada |
+| `Rastro.exe programas [--busca TEXTO]` | Programas instalados, do maior para o menor, com pasta e chave |
+| `Rastro.exe sobras` | Pastas deixadas por programas desinstalados, com avaliação `provavel` ou `revisar` |
+| `Rastro.exe caches` | Caches seguros, Lixeira e Downloads, e como limpar cada um |
+| `Rastro.exe disco [PASTA] [--profundidade N] [--arquivos] [--ext log,tmp] [--min-mb N]` | O que ocupa espaço; sem PASTA, lista as unidades |
+| `Rastro.exe duplicados [PASTA...] [--min-mb N]` | Arquivos iguais, conferidos por SHA-256, com a cópia recomendada |
+| `Rastro.exe registro [--busca TEXTO]` | Entradas mortas do Registro, ou tudo o que existe de um programa |
+| `Rastro.exe analisar "PROGRAMA"` | O que um programa instalado tem no disco e no Registro |
+| `Rastro.exe desinstalar "PROGRAMA" [--aguardar]` | Salva a análise e abre o desinstalador oficial; com `--aguardar`, espera e lista o que ficou |
+| `Rastro.exe desinstalar "PROGRAMA" --conferir` | Depois do desinstalador, lista as sobras daquele programa |
+| `Rastro.exe historico` | Remoções registradas e análises salvas |
+| `Rastro.exe ajuda` | Todas as opções |
+
+## Remover com segurança (duas etapas)
+
+1. `Rastro.exe remover CAMINHO... --json` confere cada item com as mesmas regras da janela e salva um plano. Nada é removido. `--conteudo PASTA` faz o mesmo com o que há dentro de uma pasta protegida, como a Temp; `--stdin` lê um caminho por linha; `--so-verificar` só confere.
+2. `Rastro.exe remover --confirmar ID --json` confere tudo de novo, recusa o que mudou e envia o resto para a Lixeira. O plano vale 15 minutos e uma vez só.
+
+Pastas do Windows, de programas instalados e com saves de jogos (sem `--incluir-saves`) são recusadas. A Lixeira só libera espaço quando o usuário a esvazia. O Registro segue o mesmo modelo: `registro --limpar-hkcu` prepara o plano das entradas do usuário (HKCU) mostradas, e `registro --confirmar-registro ID` salva um backup e limpa.
+
+## Contrato
+
+- Códigos de saída: 0 certo (inclusive "nada a fazer"), 1 erro, 2 uso inválido, 3 só parte do plano foi removida.
+- Toda resposta JSON traz `versao_esquema`. Toda saída diferente de 0 traz `codigo` e `erro`.
+- JSON em ASCII (acentos como `\u00e7`), legível em qualquer code page. Tamanhos em bytes, datas em segundos Unix.
+- Texto para um programa sai em colunas separadas por tabulação; no terminal, alinhado. Progresso só aparece num terminal.
+- Mapas de disco ficam salvos e valem por padrão 10 a 30 minutos (`--max-idade MIN`); `--atualizar` lê de novo.
+- No Windows PowerShell 5.1, antes de usar `--stdin` com acentos: `$OutputEncoding = [Text.UTF8Encoding]::new($false)`.
+
+## Exemplos
+
+```
+PS> .\Rastro.exe sobras --limite 1 --json
+{"atalhos_quebrados":[],"bytes":161381207,"grupos":[{"arquivos":87,"avaliacao":"provavel","bytes":74240347,"chave":"framelab","motivo":"Nenhum programa instalado corresponde a esta pasta.","nome":"FrameLab","pastas":[{"arquivos":85,"bytes":74217114,"caminho":"C:\\Users\\Ana\\AppData\\Local\\FrameLab","local":"AppData\\Local","modificada":1792373033}]}],"ignorados":0,"mostrados":1,"programas_sem_pasta":[],"total":12,"versao_esquema":1}
+
+PS> .\Rastro.exe remover "C:\Users\Ana\AppData\Local\FrameLab" --json
+{"bytes":74217114,"confirmar":"Rastro.exe remover --confirmar 68558f9b","expira_em":1797652938,"itens":[{"arquivos":85,"bytes":74217114,"caminho":"C:\\Users\\Ana\\AppData\\Local\\FrameLab","pasta":true,"saves":0}],"plano":"68558f9b","recusados":[],"total_itens":1,"versao_esquema":1}
+
+PS> .\Rastro.exe remover --confirmar 68558f9b --json
+{"bytes":74217114,"falharam":[],"removidos":[{"bytes":74217114,"caminho":"C:\\Users\\Ana\\AppData\\Local\\FrameLab","lixeira":true}],"versao_esquema":1}
+
+PS> .\Rastro.exe remover --confirmar --json
+{"codigo":"uso_invalido","erro":"--confirmar precisa de um valor, n\u00e3o da op\u00e7\u00e3o --json. ...","versao_esquema":1}
+```
+
+## Dados
+
+Análises, mapas de disco, planos e registros de remoção (`limpeza-*.json`) ficam em `%LOCALAPPDATA%\Rastro`, ou numa pasta `dados` ao lado do `Rastro.exe` (modo portátil). A janela e a linha de comando usam a mesma pasta e enxergam o que a outra fez.

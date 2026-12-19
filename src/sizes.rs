@@ -3,13 +3,17 @@
 use crate::{
     audit::{self, Program},
     cleanup,
+    disk_map::DiskTree,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     os::windows::ffi::OsStrExt,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 use windows::{
     Win32::{
@@ -44,6 +48,16 @@ pub fn folder_key(program: &Program) -> String {
         audit::clean_path_str(&program.size_target).to_lowercase()
     } else {
         String::new()
+    }
+}
+
+/// Lookup key used in `program_sizes` for exact byte totals measured from Windows Installer
+/// component keypaths (WiX Burn bundles and system-dir MSI packages without a dedicated folder).
+pub fn msi_size_key(program: &Program) -> String {
+    if program.key.is_empty() {
+        String::new()
+    } else {
+        format!("msi:{}", program.key.to_lowercase())
     }
 }
 
@@ -84,59 +98,340 @@ pub fn is_dot_entry(name: &[u16]) -> bool {
         && (name[1] == 0 || (name[1] == b'.' as u16 && name[2] == 0))
 }
 
+/// What the Desinstalar screen and `Rastro.exe programas` show as the size of `program`: its
+/// measured folder, else the exact size of its Windows Installer components, else the installer's
+/// estimate. `None` while its folder is still being measured.
+pub fn size_of(program: &Program, sizes: &BTreeMap<String, Option<Size>>) -> Option<Size> {
+    let key = folder_key(program);
+    if !key.is_empty() {
+        match sizes.get(&key) {
+            Some(Some(size)) => return Some(*size),
+            Some(None) => {}
+            None => return None,
+        }
+    }
+    let msi_key = msi_size_key(program);
+    if !msi_key.is_empty()
+        && let Some(Some(size)) = sizes.get(&msi_key)
+    {
+        return Some(*size);
+    }
+    (program.estimated_bytes > 0).then_some(Size {
+        bytes: program.estimated_bytes,
+        approximate: true,
+    })
+}
+
+/// Fills in the folder and drive that Windows Installer revealed for the programs of `item`.
+/// Returns whether a program changed.
+pub fn apply_enrichment(programs: &mut [Program], item: &audit::MsiEnrichment) -> bool {
+    let mut changed = false;
+    for program in programs.iter_mut().filter(|p| p.key == item.key) {
+        if program.location.is_empty() && !item.location.is_empty() {
+            program.location.clone_from(&item.location);
+            changed = true;
+        }
+        if program.drive.is_empty() && !item.drive.is_empty() {
+            program.drive.clone_from(&item.drive);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// The exact size of the Windows Installer components of `item`, under its key in the sizes map.
+pub fn enrichment_size(item: &audit::MsiEnrichment) -> Option<(String, Size)> {
+    let bytes = item.component_bytes?;
+    Some((
+        format!("msi:{}", item.key.to_lowercase()),
+        Size {
+            bytes,
+            approximate: false,
+        },
+    ))
+}
+
+/// Measures a filtered subset of `programs` while honoring nested-folder exclusions from
+/// `all_programs`, using the persistent MSI cache in `dados` when provided. `refresh` asks
+/// Windows Installer again instead of trusting the cache.
+pub fn measure_subset(
+    programs: &mut [Program],
+    all_programs: &[Program],
+    maps: &[&DiskTree],
+    dados: Option<&Path>,
+    refresh: bool,
+    cancel: &AtomicBool,
+) -> BTreeMap<String, Option<Size>> {
+    let mut sizes = BTreeMap::new();
+    if programs.is_empty() || cancel.load(Ordering::Relaxed) {
+        return sizes;
+    }
+    // Every program, with what Windows Installer reveals: the rules below must know every
+    // program's folder to leave it out of another's size.
+    let mut everyone = all_programs.to_vec();
+    if programs
+        .iter()
+        .any(|p| !p.stale && (p.location.is_empty() || p.drive.is_empty()))
+    {
+        let fingerprint = dados.map(|dir| audit::load_msi_cache(dir, refresh));
+        // Resolved for the whole list, never only for the programs asked for: a publisher folder
+        // holding another installed program is shared, and only the whole list shows that. A
+        // partial answer would also be saved in the cache that the window reads.
+        for item in audit::resolve_msi_enrichments(&everyone, refresh, cancel) {
+            apply_enrichment(&mut everyone, &item);
+            if !programs.iter().any(|p| p.key == item.key) {
+                continue;
+            }
+            apply_enrichment(programs, &item);
+            if let Some((key, size)) = enrichment_size(&item) {
+                sizes.insert(key, Some(size));
+            }
+        }
+        if !cancel.load(Ordering::Relaxed)
+            && let (Some(dir), Some(fingerprint)) = (dados, fingerprint)
+        {
+            audit::save_msi_cache(dir, fingerprint);
+        }
+    }
+    let mut folders = pending(programs, &sizes);
+    let rules = Rules::of_slices(&[&everyone, programs]);
+    for (key, size) in measure_from_maps_with_rules(&folders, &rules, maps) {
+        folders.remove(&key);
+        sizes.insert(key, size);
+    }
+    measure_with_rules(folders, rules, cancel, false, |key, size| {
+        sizes.insert(key, size);
+    });
+    sizes
+}
+
+/// What a program's size leaves out, shared by `measure` and `measure_from_maps` so both give
+/// the same number.
+struct Rules {
+    /// Folders of every program, and the game libraries of a Steam client root: one program's
+    /// size never includes another's folder inside it.
+    excluded: BTreeSet<String>,
+    /// Read-only targets measured for programs without a folder of their own.
+    size_targets: BTreeSet<String>,
+}
+
+impl Rules {
+    fn of(programs: &[Program]) -> Self {
+        Self::of_slices(&[programs])
+    }
+
+    fn of_slices(slices: &[&[Program]]) -> Self {
+        let iter = || slices.iter().flat_map(|s| s.iter());
+        let mut excluded: BTreeSet<String> = iter()
+            .filter(|p| !p.stale && !p.location.is_empty())
+            .map(|p| audit::clean_path_str(&p.location).to_lowercase())
+            .filter(|key| !key.is_empty())
+            .collect();
+        let size_targets: BTreeSet<String> = iter()
+            .filter(|p| !p.stale && p.location.is_empty() && !p.size_target.is_empty())
+            .map(|p| audit::clean_path_str(&p.size_target).to_lowercase())
+            .filter(|key| !key.is_empty())
+            .collect();
+        // Exclude Steam game libraries when measuring the Steam client root itself.
+        for target in &size_targets {
+            if Path::new(target).join("steamapps").is_dir() {
+                for library in ["common", "shadercache", "downloading", "workshop"] {
+                    excluded.insert(format!("{target}\\steamapps\\{library}"));
+                }
+            }
+        }
+        Self {
+            excluded,
+            size_targets,
+        }
+    }
+
+    /// The excluded folders inside `folder`, leaving out those inside another one.
+    fn nested_in<'a>(&'a self, folder: &str) -> Vec<&'a str> {
+        let prefix = format!("{folder}\\");
+        let mut outer: Vec<&str> = Vec::new();
+        for dir in self
+            .excluded
+            .range(prefix.clone()..)
+            .take_while(|other| other.starts_with(&prefix))
+        {
+            if !outer.iter().any(|o| dir.starts_with(&format!("{o}\\"))) {
+                outer.push(dir);
+            }
+        }
+        outer
+    }
+}
+
+/// Sizes of `folders` read from disk maps already in memory instead of the disk, with the rules of
+/// `measure`. Only folders a map has are answered; the others are left to `measure`.
+///
+/// The numbers match `measure` except for files with classic NTFS compression or sparse files,
+/// which the map counts by the space they take.
+pub fn measure_from_maps(
+    folders: &BTreeSet<String>,
+    programs: &[Program],
+    maps: &[&DiskTree],
+) -> BTreeMap<String, Option<Size>> {
+    measure_from_maps_with_rules(folders, &Rules::of(programs), maps)
+}
+
+fn measure_from_maps_with_rules(
+    folders: &BTreeSet<String>,
+    rules: &Rules,
+    maps: &[&DiskTree],
+) -> BTreeMap<String, Option<Size>> {
+    let mut found = BTreeMap::new();
+    for target in folders {
+        let is_size_target = rules.size_targets.contains(target);
+        if !is_size_target && !audit::useful_direct(target) {
+            // Broad folders, such as a whole game library, do not belong to one program.
+            found.insert(target.clone(), None);
+            continue;
+        }
+        let path = Path::new(target);
+        let Some((tree, id)) = maps
+            .iter()
+            .filter(|t| audit::inside(target, &t.root_path.to_string_lossy()))
+            .filter_map(|t| Some((*t, t.find_path(path)?)))
+            .max_by_key(|(t, _)| t.scanned_at)
+        else {
+            continue;
+        };
+        let Some(node) = tree.node(id) else {
+            continue;
+        };
+        let size = if !node.is_dir() {
+            // Only a size target may be a single file, as `measure` does.
+            (is_size_target && node.bytes > 0).then_some(Size {
+                bytes: node.bytes,
+                approximate: false,
+            })
+        } else {
+            let inner: u64 = rules
+                .nested_in(target)
+                .into_iter()
+                .filter_map(|dir| tree.find_path(Path::new(dir)))
+                .filter_map(|nested| tree.node(nested))
+                .map(|n| n.bytes)
+                .sum();
+            let bytes = node.bytes.saturating_sub(inner);
+            (bytes > 0).then_some(Size {
+                bytes,
+                approximate: node.partial(),
+            })
+        };
+        found.insert(target.clone(), size);
+    }
+    found
+}
+
 /// Measures each target and calls `done` as soon as it finishes; `None` means the target cannot
 /// be measured. Only file listings are read via `FindFirstFileExW` (`FindExInfoBasic` +
-/// `FIND_FIRST_EX_LARGE_FETCH`), never file contents, and Windows serves other programs first:
-/// this thread gets background priority for processor, disk and memory.
+/// `FIND_FIRST_EX_LARGE_FETCH`), never file contents. With `background`, Windows serves other
+/// programs first: the threads get background priority for processor, disk and memory, including
+/// the calling one, for good.
 pub fn measure(
     folders: BTreeSet<String>,
     programs: &[Program],
     cancel: &AtomicBool,
+    background: bool,
+    done: impl FnMut(String, Option<Size>),
+) {
+    if folders.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    measure_with_rules(folders, Rules::of(programs), cancel, background, done);
+}
+
+fn measure_with_rules(
+    folders: BTreeSet<String>,
+    rules: Rules,
+    cancel: &AtomicBool,
+    background: bool,
     mut done: impl FnMut(String, Option<Size>),
 ) {
-    audit::use_background_priority();
-    let mut all_dirs: BTreeSet<String> = programs
-        .iter()
-        .filter(|p| !p.stale && !p.location.is_empty())
-        .map(|p| audit::clean_path_str(&p.location).to_lowercase())
-        .filter(|key| !key.is_empty())
-        .collect();
-    let size_targets: BTreeSet<String> = programs
-        .iter()
-        .filter(|p| !p.stale && p.location.is_empty() && !p.size_target.is_empty())
-        .map(|p| audit::clean_path_str(&p.size_target).to_lowercase())
-        .filter(|key| !key.is_empty())
-        .collect();
-    // Exclude Steam game libraries when measuring the Steam client root itself.
-    for target in &size_targets {
-        if Path::new(target).join("steamapps").is_dir() {
-            all_dirs.insert(format!("{target}\\steamapps\\common"));
-            all_dirs.insert(format!("{target}\\steamapps\\shadercache"));
-            all_dirs.insert(format!("{target}\\steamapps\\downloading"));
-        }
+    if folders.is_empty() || cancel.load(Ordering::Relaxed) {
+        return;
     }
+    if background {
+        audit::use_background_priority();
+    }
+    let Rules {
+        excluded: all_dirs,
+        size_targets,
+    } = rules;
 
-    for target in folders {
-        let size = if size_targets.contains(&target) {
-            let p = Path::new(&target);
+    let targets: Vec<String> = folders.into_iter().collect();
+    let measure_one = |target: &str| -> Option<Size> {
+        if size_targets.contains(target) {
+            let p = Path::new(target);
             if p.is_file() {
-                single_file_size(&target)
+                single_file_size(target)
             } else if p.is_dir() {
-                folder_size(&target, &all_dirs, cancel)
+                folder_size(target, &all_dirs, cancel)
             } else {
                 None
             }
-        } else if audit::useful_direct(&target) {
+        } else if audit::useful_direct(target) {
             // Broad folders, such as a whole game library, do not belong to one program.
-            folder_size(&target, &all_dirs, cancel)
+            folder_size(target, &all_dirs, cancel)
         } else {
             None
-        };
-        if cancel.load(Ordering::Relaxed) {
-            return;
         }
-        done(target, size);
+    };
+
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let workers = (cores / 2).clamp(2, 4).min(targets.len());
+    if workers <= 1 {
+        for target in targets {
+            let size = measure_one(&target);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            done(target, size);
+        }
+        return;
     }
+
+    let next_idx = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<(String, Option<Size>)>();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next_idx = &next_idx;
+            let targets = &targets;
+            let measure_one = &measure_one;
+            scope.spawn(move || {
+                if background {
+                    audit::use_background_priority();
+                }
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(target) = targets.get(idx) else {
+                        break;
+                    };
+                    let size = measure_one(target);
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if tx.send((target.clone(), size)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (target, size) in rx {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            done(target, size);
+        }
+    });
 }
 
 fn single_file_size(path: &str) -> Option<Size> {
@@ -299,7 +594,7 @@ mod tests {
         // A thread of its own, because `measure` lowers the priority of the current one.
         std::thread::spawn(move || {
             let mut found = BTreeMap::new();
-            measure(folders, &programs, &AtomicBool::new(cancel), |key, size| {
+            measure(folders, &programs, &AtomicBool::new(cancel), true, |key, size| {
                 found.insert(key, size);
             });
             found
@@ -382,6 +677,7 @@ mod tests {
         let t_msi = std::time::Instant::now();
         let enriched = audit::resolve_msi_enrichments(&apps, true, &AtomicBool::new(false));
         let msi_ms = t_msi.elapsed().as_millis();
+        let mut msi_sizes: BTreeMap<String, Size> = BTreeMap::new();
         for item in &enriched {
             for app in apps.iter_mut().filter(|a| a.key == item.key) {
                 if app.location.is_empty() && !item.location.is_empty() {
@@ -390,6 +686,15 @@ mod tests {
                 if app.drive.is_empty() && !item.drive.is_empty() {
                     app.drive = item.drive.clone();
                 }
+            }
+            if let Some(bytes) = item.component_bytes {
+                msi_sizes.insert(
+                    format!("msi:{}", item.key.to_lowercase()),
+                    Size {
+                        bytes,
+                        approximate: false,
+                    },
+                );
             }
         }
         let t_msi2 = std::time::Instant::now();
@@ -410,7 +715,8 @@ mod tests {
         for p in &visible {
             let key = folder_key(p);
             let measured = (!key.is_empty()).then(|| found.get(&key).copied().flatten()).flatten();
-            let size = measured.or_else(|| {
+            let msi_measured = msi_sizes.get(&msi_size_key(p)).copied();
+            let size = measured.or(msi_measured).or_else(|| {
                 (p.estimated_bytes > 0).then_some(Size {
                     bytes: p.estimated_bytes,
                     approximate: true,

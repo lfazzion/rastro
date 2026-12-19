@@ -1,0 +1,51 @@
+# Roteiro das imagens da página: lido por scripts\gerar-capturas.ps1 (comandos em src\ui\demo.rs).
+theme light
+tab sobras
+status Varredura concluída: 8 grupos, 1,90 GB
+wait 40
+shot sobras-claro.bmp
+confirm
+wait 30
+shot confirmar-claro.bmp
+close
+tab desinstalar
+status Sobras de Spotify verificadas: 148 arquivos, 432 MB
+wait 30
+shot desinstalar-claro.bmp
+tab registro
+origin spotify
+status Registro analisado: 14 referências mortas (11 em HKCU · 3 em HKLM com Admin)
+wait 30
+shot registro-claro.bmp
+tab disco
+status Mapa de C: atualizado: 27.262 arquivos, 374 GB
+wait 10
+toggle C:\Users
+toggle C:\Users\Ana
+toggle C:\Users\Ana\Videos
+select C:\Users\Ana\Videos\OBS
+wait 40
+shot disco-claro.bmp
+theme dark
+tab sobras
+status Varredura concluída: 8 grupos, 1,90 GB
+wait 40
+shot sobras-escuro.bmp
+confirm
+wait 30
+shot confirmar-escuro.bmp
+close
+tab desinstalar
+status Sobras de Spotify verificadas: 148 arquivos, 432 MB
+wait 30
+shot desinstalar-escuro.bmp
+tab registro
+origin spotify
+status Registro analisado: 14 referências mortas (11 em HKCU · 3 em HKLM com Admin)
+wait 30
+shot registro-escuro.bmp
+tab disco
+status Mapa de C: atualizado: 27.262 arquivos, 374 GB
+wait 10
+wait 40
+shot disco-escuro.bmp

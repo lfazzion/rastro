@@ -1,5 +1,5 @@
 use eframe::{
-    egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, TextStyle, Vec2},
+    egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Shadow, Stroke, TextStyle, Vec2},
     epaint::text::{FontInsert, FontPriority, InsertFontFamily},
 };
 use std::{path::PathBuf, sync::Arc};
@@ -30,7 +30,6 @@ pub struct Palette {
     pub primary_ink: Color32,
     pub accent: Color32,
     pub accent_soft: Color32,
-    pub accent_ink: Color32,
     pub warn: Color32,
     pub warn_soft: Color32,
     pub danger: Color32,
@@ -40,6 +39,11 @@ pub struct Palette {
     pub info: Color32,
     pub info_soft: Color32,
     pub backdrop: Color32,
+    pub shadow: Color32,
+    /// Track of a switch that is on, and of one that turns on something risky. Brighter than
+    /// the text colors: a white knob sits on them, as on macOS.
+    pub switch_on: Color32,
+    pub switch_danger: Color32,
 }
 
 impl Palette {
@@ -50,69 +54,96 @@ impl Palette {
         }
     }
 
+    /// Graphite neutrals in the spirit of macOS dark mode: surfaces get lighter as they come
+    /// forward, edges are hairlines and color is kept for meaning.
     pub fn dark() -> Self {
         Self {
-            canvas: Color32::from_rgb(13, 14, 17),
-            rail: Color32::from_rgb(17, 18, 22),
-            surface: Color32::from_rgb(22, 24, 29),
-            surface_hover: Color32::from_rgb(30, 33, 40),
-            surface_active: Color32::from_rgb(34, 38, 47),
-            surface_raised: Color32::from_rgb(26, 28, 34),
-            input_bg: Color32::from_rgb(16, 17, 21),
-            border: Color32::from_rgb(44, 48, 58),
-            border_strong: Color32::from_rgb(104, 110, 126),
-            divider: Color32::from_rgb(29, 31, 38),
-            text_primary: Color32::from_rgb(238, 240, 244),
-            text_secondary: Color32::from_rgb(178, 183, 195),
-            text_muted: Color32::from_rgb(141, 147, 161),
-            primary_bg: Color32::from_rgb(238, 240, 245),
+            canvas: Color32::from_rgb(23, 23, 25),
+            rail: Color32::from_rgb(29, 29, 32),
+            surface: Color32::from_rgb(33, 33, 36),
+            surface_hover: Color32::from_rgb(43, 43, 47),
+            surface_active: Color32::from_rgb(48, 48, 52),
+            surface_raised: Color32::from_rgb(38, 38, 41),
+            input_bg: Color32::from_rgb(28, 28, 31),
+            border: Color32::from_rgb(52, 52, 57),
+            border_strong: Color32::from_rgb(118, 118, 126),
+            divider: Color32::from_rgb(42, 42, 46),
+            text_primary: Color32::from_rgb(245, 245, 247),
+            text_secondary: Color32::from_rgb(196, 196, 204),
+            text_muted: Color32::from_rgb(166, 166, 174),
+            primary_bg: Color32::from_rgb(242, 242, 245),
             primary_hover: Color32::from_rgb(255, 255, 255),
-            primary_ink: Color32::from_rgb(13, 14, 17),
+            primary_ink: Color32::from_rgb(23, 23, 25),
             accent: Color32::from_rgb(45, 212, 161),
-            accent_soft: Color32::from_rgba_unmultiplied(45, 212, 161, 20),
-            accent_ink: Color32::from_rgb(8, 26, 20),
+            accent_soft: Color32::from_rgba_unmultiplied(45, 212, 161, 22),
             warn: Color32::from_rgb(240, 178, 72),
             warn_soft: Color32::from_rgba_unmultiplied(240, 178, 72, 22),
             danger: Color32::from_rgb(248, 122, 132),
             danger_solid: Color32::from_rgb(196, 43, 60),
             danger_solid_hover: Color32::from_rgb(176, 34, 50),
             danger_soft: Color32::from_rgba_unmultiplied(240, 102, 114, 20),
-            info: Color32::from_rgb(126, 148, 248),
-            info_soft: Color32::from_rgba_unmultiplied(126, 148, 248, 20),
-            backdrop: Color32::from_rgba_unmultiplied(5, 6, 8, 185),
+            info: Color32::from_rgb(138, 160, 252),
+            info_soft: Color32::from_rgba_unmultiplied(138, 160, 252, 20),
+            backdrop: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+            shadow: Color32::from_black_alpha(96),
+            switch_on: Color32::from_rgb(30, 166, 118),
+            switch_danger: Color32::from_rgb(222, 56, 48),
         }
     }
 
+    /// Soft grays in the spirit of macOS light mode: white cards on a light gray canvas.
     pub fn light() -> Self {
         Self {
-            canvas: Color32::from_rgb(248, 249, 251),
-            rail: Color32::from_rgb(241, 242, 246),
+            canvas: Color32::from_rgb(245, 245, 247),
+            rail: Color32::from_rgb(236, 236, 240),
             surface: Color32::from_rgb(255, 255, 255),
-            surface_hover: Color32::from_rgb(243, 244, 248),
-            surface_active: Color32::from_rgb(233, 236, 243),
+            surface_hover: Color32::from_rgb(237, 237, 241),
+            surface_active: Color32::from_rgb(228, 228, 233),
             surface_raised: Color32::from_rgb(255, 255, 255),
             input_bg: Color32::from_rgb(255, 255, 255),
-            border: Color32::from_rgb(224, 227, 234),
-            border_strong: Color32::from_rgb(134, 141, 155),
-            divider: Color32::from_rgb(232, 234, 240),
-            text_primary: Color32::from_rgb(18, 20, 26),
-            text_secondary: Color32::from_rgb(68, 74, 88),
-            text_muted: Color32::from_rgb(92, 99, 114),
-            primary_bg: Color32::from_rgb(22, 24, 30),
-            primary_hover: Color32::from_rgb(38, 42, 52),
+            border: Color32::from_rgb(224, 224, 229),
+            border_strong: Color32::from_rgb(138, 138, 145),
+            divider: Color32::from_rgb(232, 232, 236),
+            text_primary: Color32::from_rgb(29, 29, 31),
+            text_secondary: Color32::from_rgb(66, 66, 72),
+            text_muted: Color32::from_rgb(99, 99, 106),
+            primary_bg: Color32::from_rgb(29, 29, 31),
+            primary_hover: Color32::from_rgb(60, 60, 66),
             primary_ink: Color32::from_rgb(255, 255, 255),
             accent: Color32::from_rgb(8, 110, 80),
             accent_soft: Color32::from_rgba_unmultiplied(13, 148, 108, 18),
-            accent_ink: Color32::from_rgb(255, 255, 255),
-            warn: Color32::from_rgb(148, 82, 4),
+            warn: Color32::from_rgb(138, 76, 4),
             warn_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 20),
-            danger: Color32::from_rgb(188, 28, 50),
+            danger: Color32::from_rgb(178, 24, 46),
             danger_solid: Color32::from_rgb(196, 32, 54),
             danger_solid_hover: Color32::from_rgb(170, 24, 44),
             danger_soft: Color32::from_rgba_unmultiplied(214, 40, 62, 16),
             info: Color32::from_rgb(64, 71, 200),
             info_soft: Color32::from_rgba_unmultiplied(79, 86, 224, 18),
-            backdrop: Color32::from_rgba_unmultiplied(15, 23, 42, 95),
+            backdrop: Color32::from_rgba_unmultiplied(18, 18, 24, 72),
+            shadow: Color32::from_black_alpha(26),
+            switch_on: Color32::from_rgb(30, 184, 132),
+            switch_danger: Color32::from_rgb(255, 59, 48),
+        }
+    }
+
+    /// Shadow under cards: barely there, it only lifts them off the canvas.
+    pub fn card_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 1],
+            blur: 4,
+            spread: 0,
+            color: self.shadow.gamma_multiply(0.6),
+        }
+    }
+
+    /// Shadow under dialogs, menus and notifications.
+    pub fn float_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 10],
+            blur: 36,
+            spread: 0,
+            color: self.shadow,
         }
     }
 }
@@ -325,9 +356,16 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.warn_fg_color = p.warn;
     visuals.error_fg_color = p.danger;
 
-    visuals.window_corner_radius = CornerRadius::same(14);
-    visuals.window_stroke = Stroke::new(1.0_f32, p.border_strong);
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.menu_corner_radius = CornerRadius::same(12);
+    visuals.window_shadow = p.float_shadow();
+    visuals.popup_shadow = Shadow {
+        offset: [0, 6],
+        blur: 22,
+        spread: 0,
+        color: p.shadow,
+    };
 
     visuals.selection.bg_fill = p.accent_soft;
     visuals.selection.stroke = Stroke::new(1.0_f32, p.accent);
@@ -362,9 +400,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.border_strong);
     visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
-    ctx.set_visuals(visuals);
-
     let mut style = (*ctx.style()).clone();
+    style.visuals = visuals;
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 7.0);
     style.spacing.window_margin = Margin::same(20);
@@ -374,6 +411,8 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
     // Keeps the bar beside the content instead of over it.
     style.spacing.scroll.floating_allocated_width = 10.0;
     style.interaction.tooltip_delay = 0.35;
+    // Fades of menus, dialogs and tooltips; none when Windows is set to show no animations.
+    style.animation_time = if crate::ui::motion::enabled() { 0.16 } else { 0.0 };
 
     style
         .text_styles
@@ -387,7 +426,16 @@ pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> Palette {
         .text_styles
         .insert(TextStyle::Monospace, font_mono(12.0));
 
-    ctx.set_style(style);
+    // egui keeps one style per theme and picks the one that matches Windows. Menus and popups
+    // draw with that style, so with Windows light and Rastro dark they came out light with
+    // light text. Both slots get this style, and egui follows Rastro's choice, not Windows'.
+    let style = std::sync::Arc::new(style);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
+    ctx.set_theme(match mode {
+        ThemeMode::Dark => egui::Theme::Dark,
+        ThemeMode::Light => egui::Theme::Light,
+    });
 
     let sys_theme = match mode {
         ThemeMode::Dark => egui::SystemTheme::Dark,
@@ -463,11 +511,33 @@ mod tests {
                 (p.primary_ink, p.primary_hover),
                 (Color32::WHITE, p.danger_solid),
                 (Color32::WHITE, p.danger_solid_hover),
-                (p.accent_ink, p.accent),
             ] {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= 4.5, "{mode:?} {fg:?} on {bg:?}: {ratio:.2}");
             }
+        }
+    }
+
+    /// Menus and popups take egui's style for its current theme. With Windows light and Rastro
+    /// dark they came out with egui's default light fill under Rastro's light text.
+    #[test]
+    fn menus_use_the_chosen_theme_whatever_the_windows_theme() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let ctx = egui::Context::default();
+            let p = apply_theme(&ctx, mode);
+            for windows in [egui::Theme::Dark, egui::Theme::Light] {
+                let style = ctx.options(|o| match windows {
+                    egui::Theme::Dark => o.dark_style.clone(),
+                    egui::Theme::Light => o.light_style.clone(),
+                });
+                assert_eq!(style.visuals.window_fill, p.surface_raised, "{mode:?} on {windows:?}");
+                assert_eq!(style.visuals.override_text_color, Some(p.text_primary));
+            }
+            let chosen = match mode {
+                ThemeMode::Dark => egui::ThemePreference::Dark,
+                ThemeMode::Light => egui::ThemePreference::Light,
+            };
+            assert_eq!(ctx.options(|o| o.theme_preference), chosen);
         }
     }
 

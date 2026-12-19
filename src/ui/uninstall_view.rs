@@ -1,12 +1,14 @@
 use crate::{
     audit::{self, FileEntry, Program, Snapshot},
+    cleanup,
     sizes::Size,
     ui::{
         AppData, AuditPhase, CleanupItemSpec, FileStateFilter, ProgramSort, Tab,
         UiAction, UiInputs, ViewCaches,
         components::{
-            LIST_ROW_HEIGHT, ListRow, Step, activity_line, checkbox, danger_button, drive_badge, dropdown, elided, empty_state,
-            filter_pill, hrow, icon_button, path_row, registry_rows, search_input,
+            LIST_ROW_HEIGHT, ListRow, activity_line, checkbox, danger_button, drive_badge, dropdown, elided, empty_state,
+            disclosure_icon, filter_pill, hrow, icon_button, path_row, primary_button, registry_rows,
+            search_input,
             secondary_button, semantic_badge, split_widths, stat_strip,
             vertical_split_divider, virtual_rows,
         },
@@ -17,7 +19,7 @@ use crate::{
     },
 };
 use eframe::egui::{
-    self, CornerRadius, RichText, Stroke, Vec2, scroll_area::ScrollBarVisibility,
+    self, RichText, Vec2, scroll_area::ScrollBarVisibility,
 };
 use std::{
     path::{Path, PathBuf},
@@ -190,11 +192,7 @@ fn size_text(size: Size) -> String {
 }
 
 fn card(p: &Palette, margin: egui::Margin) -> egui::Frame {
-    egui::Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(margin)
+    crate::ui::components::card(p, margin)
 }
 
 fn render_stage(
@@ -280,20 +278,47 @@ fn render_identity(
     } else {
         format!("versão {}", program.version)
     };
-    let size = match data.size_of(program) {
-        Some(size) if installed => size_text(size),
-        _ => String::new(),
+    let bundle_children = data
+        .bundle_child_counts
+        .get(&program.key)
+        .copied()
+        .unwrap_or(0);
+    let measured_size = installed.then(|| data.size_of(program)).flatten();
+    let size = match measured_size {
+        Some(size) if size.approximate => format!("{} (estimado)", size_text(size)),
+        Some(size) => size_text(size),
+        None => String::new(),
     };
-    let meta: Vec<&str> = [program.publisher.as_str(), version.as_str(), size.as_str()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
+    let subcomponents = if bundle_children > 0 {
+        count_of(bundle_children, "subcomponente MSI", "subcomponentes MSI")
+    } else {
+        String::new()
+    };
+    let meta: Vec<&str> = [
+        program.publisher.as_str(),
+        version.as_str(),
+        size.as_str(),
+        subcomponents.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect();
     if !meta.is_empty() {
-        ui.label(
+        let meta_resp = ui.label(
             RichText::new(meta.join("  ·  "))
                 .font(font_body(13.0))
                 .color(p.text_secondary),
         );
+        if let Some(sz) = measured_size {
+            let tip = if sz.approximate {
+                "Tamanho estimado informado pelo instalador no Registro (sem pasta dedicada ou componentes MSI medidos)."
+            } else if bundle_children > 0 {
+                "Tamanho real medido nos subcomponentes instalados deste pacote composto. A análise abaixo soma também dados em AppData e ProgramData."
+            } else {
+                "Tamanho medido na pasta de instalação. A análise abaixo inclui também dados em AppData, ProgramData e Documentos."
+            };
+            meta_resp.on_hover_text(tip);
+        }
     }
     if !program.location.is_empty() {
         let (copied, open) = path_row(ui, p, &program.location, installed);
@@ -313,13 +338,13 @@ fn render_activity(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut
             true,
             Icon::Check,
             p.accent,
-            "Anotando os arquivos. O desinstalador abre em seguida.".to_owned(),
+            "Verificando os arquivos. O desinstalador abre em seguida.".to_owned(),
         ),
         (Some(AuditPhase::Before), ..) => (
             true,
             Icon::Check,
             p.accent,
-            "Anotando os arquivos do programa…".to_owned(),
+            "Verificando os arquivos do programa…".to_owned(),
         ),
         (Some(AuditPhase::After), ..) => (
             true,
@@ -394,67 +419,79 @@ fn render_steps(
         .as_ref()
         .is_some_and(|(watched, _)| audit::same_program(watched, program));
 
-    let steps = [
-        (
-            Step {
-                number: 1,
-                title: "Desinstalar",
-                detail: if removed {
-                    "Concluído"
-                } else if watching {
-                    "Aguardando o desinstalador…"
-                } else if data.uninstall_queued {
-                    "Abre ao fim da análise"
-                } else if epic_uninstaller {
-                    "Abre a biblioteca da Epic Games"
-                } else if has_uninstaller {
-                    "Abre o desinstalador oficial"
-                } else {
-                    "Pelas Configurações do Windows"
-                },
-                done: removed,
-                next: !removed && !watching,
-                enabled: !busy && installed && !data.uninstall_queued,
-            },
-            UiAction::Uninstall,
-        ),
-        (
-            Step {
-                number: 2,
-                title: "Verificar sobras",
-                detail: if data.verifying() {
-                    "Procurando…"
-                } else if verified {
-                    "Feito. Verificar de novo"
-                } else if removed {
-                    "Mostra o que ficou"
-                } else {
-                    "Começa sozinho ao terminar"
-                },
-                done: verified,
-                next: removed && !verified,
-                enabled: !busy && data.auditing.is_none() && data.has_baseline(),
-            },
-            UiAction::BeginAudit(AuditPhase::After),
-        ),
-    ];
-
-    if ui.available_width() >= 400.0 {
-        ui.columns(2, |cols| {
-            for (ui, (step, action)) in cols.iter_mut().zip(steps) {
-                if step.show(ui, p).clicked() {
-                    actions.push(action);
-                }
-            }
-        });
+    // Two real buttons in the order they are used. The one to press now is the primary button;
+    // a line under them says what each one does.
+    let uninstall_label = if removed {
+        "Desinstalado"
+    } else if watching {
+        "Aguardando o desinstalador…"
     } else {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        for (step, action) in steps {
-            if step.show(ui, p).clicked() {
-                actions.push(action);
-            }
+        "Desinstalar"
+    };
+    let uninstall_detail = if removed {
+        "Programa removido"
+    } else if watching {
+        "Termine a desinstalação na janela que abriu"
+    } else if data.uninstall_queued {
+        "O desinstalador abre ao fim da análise"
+    } else if epic_uninstaller {
+        "Abre a biblioteca da Epic Games"
+    } else if has_uninstaller {
+        "Abre o desinstalador oficial"
+    } else {
+        "Abre as Configurações do Windows"
+    };
+    let verify_label = if data.verifying() {
+        "Procurando…"
+    } else if verified {
+        "Verificar de novo"
+    } else {
+        "Verificar sobras"
+    };
+    let verify_detail = if removed || verified {
+        "Mostra o que ficou para trás"
+    } else {
+        "Começa sozinha quando o desinstalador terminar"
+    };
+    let uninstall_enabled = !busy && installed && !data.uninstall_queued;
+    let verify_enabled = !busy && data.auditing.is_none() && data.has_baseline();
+    let uninstall_next = !removed && !watching;
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let uninstall_icon = if removed { Icon::Check } else { Icon::ExternalLink };
+        let uninstall = if uninstall_next {
+            primary_button(ui, p, Some(uninstall_icon), uninstall_label, uninstall_enabled)
+        } else {
+            secondary_button(ui, p, Some(uninstall_icon), uninstall_label, uninstall_enabled)
+        };
+        if uninstall.on_hover_text(uninstall_detail).clicked() {
+            actions.push(UiAction::Uninstall);
         }
-    }
+        let verify = if removed && !verified {
+            primary_button(ui, p, Some(Icon::Radar), verify_label, verify_enabled)
+        } else {
+            secondary_button(ui, p, Some(Icon::Radar), verify_label, verify_enabled)
+        };
+        if verify.on_hover_text(verify_detail).clicked() {
+            actions.push(UiAction::BeginAudit(AuditPhase::After));
+        }
+    });
+    ui.add_space(2.0);
+    let caption = if verified {
+        "Sobras verificadas. O resultado está abaixo.".to_owned()
+    } else if removed {
+        "Programa removido. Verifique o que ficou para trás.".to_owned()
+    } else {
+        format!(
+            "{uninstall_detail}. A verificação de sobras começa sozinha quando o desinstalador terminar."
+        )
+    };
+    ui.label(
+        RichText::new(caption)
+            .font(font_body(12.0))
+            .color(p.text_muted),
+    );
 }
 
 fn render_search_options(
@@ -470,6 +507,7 @@ fn render_search_options(
             .font(font_body(13.0))
             .color(p.text_secondary),
     )
+    .icon(disclosure_icon)
     .show(ui, |ui| {
         ui.add_enabled_ui(!data.busy(), |ui| {
             for (label, hint, text) in [
@@ -568,6 +606,37 @@ pub fn render_snapshot_results(
     stats.push(("No Registro", thousands(s.registry.len()), None));
     stat_strip(ui, p, &stats);
 
+    if !is_after
+        && let Some(install_sz) = data.size_of(&s.program)
+    {
+        let total = caches.result_total_bytes;
+        if !install_sz.approximate
+            && total > install_sz.bytes.saturating_add(25 * 1024 * 1024)
+            && total.saturating_mul(4) >= install_sz.bytes.saturating_mul(5)
+        {
+            let extra = total - install_sz.bytes;
+            ui.label(
+                RichText::new(format!(
+                    "Inclui {} de dados e caches fora da pasta de instalação (ex.: AppData / ProgramData).",
+                    audit::bytes(extra)
+                ))
+                .font(font_body(12.0))
+                .color(p.text_muted),
+            );
+        } else if install_sz.approximate
+            && install_sz.bytes > total.saturating_add(25 * 1024 * 1024)
+            && install_sz.bytes >= total.saturating_mul(2)
+        {
+            ui.label(
+                RichText::new(
+                    "O tamanho com ≈ no cabeçalho é apenas uma estimativa do instalador; acima estão os arquivos realmente localizados.",
+                )
+                .font(font_body(12.0))
+                .color(p.text_muted),
+            );
+        }
+    }
+
     if can_remove {
         render_selection_bar(ui, s, data, caches, p, actions);
         render_roots(ui, s, data, caches, p, actions);
@@ -584,6 +653,7 @@ pub fn render_snapshot_results(
                 .font(font_body(13.0))
                 .color(p.text_secondary),
         )
+        .icon(disclosure_icon)
         .show(ui, |ui| {
             for issue in &s.issues {
                 ui.label(
@@ -629,9 +699,9 @@ fn render_result_header(
         }
     });
     let mut meta = format!(
-        "{}  ·  {} examinados",
+        "{}  ·  {}",
         audit::format_date(s.timestamp),
-        count_of(s.examined, "arquivo", "arquivos")
+        count_of(s.examined, "arquivo examinado", "arquivos examinados")
     );
     if !s.internal_names.is_empty() {
         meta.push_str(&format!(
@@ -702,21 +772,31 @@ fn render_selection_bar(
             .iter()
             .filter(|(root, ..)| data.selected_snapshot_roots.contains(root))
     };
-    let count = roots().count() + data.selected_snapshot_files.len();
+    let active_files: Vec<PathBuf> = s
+        .files
+        .iter()
+        .map(|f| PathBuf::from(&f.path))
+        .filter(|p| data.selected_snapshot_files.contains(p))
+        .collect();
+    let count = roots().count() + active_files.len();
     if count == 0 {
         return;
     }
     hrow(ui, 36.0, |ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = format!("Enviar {count} à Lixeira");
+            let label = if data.permanent_delete {
+                format!("Excluir {count}")
+            } else {
+                format!("Enviar {count} à Lixeira")
+            };
             if danger_button(ui, p, Some(Icon::Trash), &label, data.can_clean(), true).clicked() {
                 let mut specs: Vec<_> = roots()
                     .map(|(root, ..)| CleanupItemSpec::SnapshotRoot(root.clone(), Arc::clone(s)))
                     .collect();
                 specs.extend(
-                    data.selected_snapshot_files
-                        .iter()
-                        .map(|f| CleanupItemSpec::SnapshotFile(f.clone(), Arc::clone(s))),
+                    active_files
+                        .into_iter()
+                        .map(|f| CleanupItemSpec::SnapshotFile(f, Arc::clone(s))),
                 );
                 actions.push(UiAction::PrepareCleanup(specs));
             }
@@ -753,7 +833,11 @@ fn render_roots(
                     ui,
                     p,
                     Icon::Trash,
-                    "Enviar esta pasta à Lixeira",
+                    if data.permanent_delete {
+                        "Excluir esta pasta"
+                    } else {
+                        "Enviar esta pasta à Lixeira"
+                    },
                     data.can_clean(),
                 )
                 .clicked()
@@ -834,9 +918,15 @@ fn render_files(
                 .file_indices
                 .iter()
                 .filter_map(|&idx| s.files.get(idx))
-                .filter(|f| f.other_programs.is_empty())
+                .filter(|f| {
+                    f.other_programs.is_empty() && cleanup::protected_reason(&f.path, false).is_none()
+                })
                 .all(|f| data.selected_snapshot_files.contains(Path::new(&f.path)));
-        let label = format!("Selecionar os {} exibidos", caches.visible_eligible_files);
+        let label = if caches.visible_eligible_files == 1 {
+            "Selecionar 1 exibido".to_owned()
+        } else {
+            format!("Selecionar os {} exibidos", caches.visible_eligible_files)
+        };
         if checkbox(ui, p, &mut all, &label).clicked() {
             actions.push(UiAction::SelectAllVisibleSnapshotFiles(all));
         }
@@ -866,7 +956,8 @@ fn render_files(
                     return;
                 };
                 let path = Path::new(&file.path);
-                let removable = can_remove && file.other_programs.is_empty();
+                let protected = cleanup::protected_reason(&file.path, false).is_some();
+                let removable = can_remove && file.other_programs.is_empty() && !protected;
                 let response = ListRow {
                     title: &path.file_name().unwrap_or_default().to_string_lossy(),
                     title_right: Some((audit::bytes(file.bytes), p.text_secondary)),
@@ -933,6 +1024,14 @@ fn render_file_details(
                 .color(p.warn),
             );
         }
+        let protected_msg = cleanup::protected_reason(&file.path, false);
+        if let Some(reason) = protected_msg {
+            ui.label(
+                RichText::new(format!("Somente consulta: {reason}"))
+                    .font(font_body(12.5))
+                    .color(p.text_muted),
+            );
+        }
         ui.horizontal(|ui| {
             if secondary_button(ui, p, Some(Icon::FolderOpen), "Abrir a pasta", true).clicked()
                 && let Some(parent) = Path::new(&file.path).parent()
@@ -941,11 +1040,16 @@ fn render_file_details(
             }
             if can_remove
                 && file.other_programs.is_empty()
+                && protected_msg.is_none()
                 && danger_button(
                     ui,
                     p,
                     Some(Icon::Trash),
-                    "Enviar à Lixeira",
+                    if data.permanent_delete {
+                        "Excluir"
+                    } else {
+                        "Enviar à Lixeira"
+                    },
                     data.can_clean(),
                     false,
                 )
@@ -970,14 +1074,26 @@ fn render_registry(
     if s.registry.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(
-        RichText::new(format!(
+    let confirmed_count = s.registry.iter().filter(|r| r.confirmed).count();
+    let header_title = if confirmed_count > 0 {
+        format!(
+            "Referências no Registro ({} · {} confirmada{}), somente consulta",
+            s.registry.len(),
+            confirmed_count,
+            if confirmed_count == 1 { "" } else { "s" }
+        )
+    } else {
+        format!(
             "Referências no Registro ({}), somente consulta",
             s.registry.len()
-        ))
-        .font(font_body(13.0))
-        .color(p.text_secondary),
+        )
+    };
+    egui::CollapsingHeader::new(
+        RichText::new(header_title)
+            .font(font_body(13.0))
+            .color(p.text_secondary),
     )
+    .icon(disclosure_icon)
     .show(ui, |ui| {
         hrow(ui, 34.0, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

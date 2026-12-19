@@ -1,8 +1,10 @@
 #[path = "src/logo.rs"]
 mod logo;
 
+use flate2::{Compression, write::ZlibEncoder};
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -62,6 +64,7 @@ fn try_embed_windows_resources() -> Result<(), String> {
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <consoleAllocationPolicy xmlns="http://schemas.microsoft.com/SMI/2024/WindowsSettings">detached</consoleAllocationPolicy>
     </windowsSettings>
   </application>
 </assembly>
@@ -116,6 +119,9 @@ END
         "cargo:rustc-link-arg-bin=rastro={}",
         out.join("rastro.res").display()
     );
+    // Restrict static DLL resolution (OPENGL32, dwmapi, uxtheme, uiautomationcore, bcrypt, etc.)
+    // to System32 BEFORE `main()` runs — blocks pre-main DLL sideloading when elevated from Downloads.
+    println!("cargo:rustc-link-arg-bin=rastro=/DEPENDENTLOADFLAG:0x800");
     Ok(())
 }
 
@@ -153,11 +159,16 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
-/// Windows `.ico` with one 32-bit BGRA bitmap per size.
+/// Windows `.ico` with 32-bit BGRA bitmaps for small sizes and PNG frames for 128/256 px.
 fn generate_ico(sizes: &[u32]) -> Vec<u8> {
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
     for &sz in sizes {
-        frames.push((sz, build_bmp_icon_frame(sz)));
+        let data = if sz >= 128 {
+            build_png_icon_frame(sz)
+        } else {
+            build_bmp_icon_frame(sz)
+        };
+        frames.push((sz, data));
     }
 
     let count = frames.len() as u16;
@@ -218,4 +229,56 @@ fn build_bmp_icon_frame(size: u32) -> Vec<u8> {
     // AND mask (all zeros since 32-bit alpha channel defines transparency)
     buf.resize(buf.len() + mask_bytes, 0);
     buf
+}
+
+fn build_png_icon_frame(size: u32) -> Vec<u8> {
+    let side = size as usize;
+    let rgba = logo::rgba(side);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&size.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&size.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type: RGBA
+    ihdr[10] = 0; // compression: deflate/zlib
+    ihdr[11] = 0; // filter method: standard
+    ihdr[12] = 0; // interlace: none
+
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    for row in rgba.chunks_exact(side * 4) {
+        encoder.write_all(&[0u8]).expect("zlib filter byte");
+        encoder.write_all(row).expect("zlib scanline");
+    }
+    let idat = encoder.finish().expect("zlib finish");
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&[chunk_type, data]).to_be_bytes());
+}
+
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &part in parts {
+        for &byte in part {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                if crc & 1 != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+    }
+    !crc
 }

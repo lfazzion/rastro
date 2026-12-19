@@ -1,19 +1,22 @@
 use crate::{
     audit, cleanup,
     disk_map::{
-        self, CONTAINER_HEADER, DiskNode, DiskTree, DriveInfo, LayoutRect, NodeId, TreemapTile,
+        self, CONTAINER_HEADER, DiskNode, DiskTree, DriveInfo, DuplicateScope, LayoutRect, NodeId,
+        TreemapTile,
     },
     ui::{
-        AppData, CleanupItemSpec, DiskColorMode, DiskListMode, Tab, UiAction, UiInputs, ViewCaches,
+        AppData, CleanupItemSpec, DiskColorMode, DiskListMode, DiskViewMode, Tab, UiAction,
+        UiInputs, ViewCaches,
         components::{
-            checkbox, danger_button, elided, elided_path, empty_state, finish_button, focus_ring,
-            hrow, icon_button, menu_item, paint_left_center, primary_button, search_input,
-            secondary_button, segmented_tabs, semantic_badge, split_widths, storage_bar,
-            vertical_split_divider, virtual_rows,
+            checkbox, danger_button, elided, elided_path, empty_state, finish_button, link_button,
+            focus_ring, hrow, icon_button, is_light, menu_item, paint_left_center,
+            primary_button, search_input, secondary_button, segmented_tabs, semantic_badge,
+            small_button, split_widths, storage_bar, vertical_split_divider, virtual_rows,
         },
         count_of, disk_cache_key, disk_colors,
         disk_place::DiskRow,
         icons::{Icon, draw_icon, paint_icon},
+        motion::{self, mix},
         theme::{Palette, font_body, font_mono, font_semibold},
         thousands,
     },
@@ -28,7 +31,7 @@ use std::{
 };
 
 const ROW_HEIGHT: f32 = 32.0;
-const CARD_HEIGHT: f32 = 50.0;
+const CARD_HEIGHT: f32 = 56.0;
 const DETAILS_HEIGHT: f32 = 62.0;
 
 pub fn render(
@@ -41,10 +44,12 @@ pub fn render(
 ) {
     render_header(ui, data, inputs, p, actions);
     ui.add_space(6.0);
-    render_places(ui, data, p, actions);
+    render_places(ui, data, inputs.disk_view_mode, p, actions);
     ui.add_space(4.0);
 
-    if data.disk_scan_blocking() {
+    if inputs.disk_view_mode == DiskViewMode::Duplicates {
+        render_duplicates_screen(ui, data, inputs, p, actions);
+    } else if data.disk_scan_blocking() {
         render_scanning(ui, data, p, actions);
     } else if let Some(tree) = &data.disk_tree {
         render_map_screen(ui, tree, data, inputs, caches, p, actions);
@@ -73,17 +78,29 @@ fn render_header(
                 .color(p.text_primary),
         );
         let map = data.disk_tree.as_ref().filter(|_| !data.disk_scan_blocking());
-        if map.is_some() {
+        if map.is_some() || !data.disk_drives.is_empty() {
             ui.add_space(10.0);
             segmented_tabs(
                 ui,
                 p,
-                &mut inputs.disk_color_mode,
+                &mut inputs.disk_view_mode,
                 &[
-                    (DiskColorMode::ByFolder, "Por pasta"),
-                    (DiskColorMode::ByCategory, "Por tipo"),
+                    (DiskViewMode::Map, "Mapa"),
+                    (DiskViewMode::Duplicates, "Duplicados"),
                 ],
             );
+            if inputs.disk_view_mode == DiskViewMode::Map && map.is_some() {
+                ui.add_space(8.0);
+                segmented_tabs(
+                    ui,
+                    p,
+                    &mut inputs.disk_color_mode,
+                    &[
+                        (DiskColorMode::ByFolder, "Por pasta"),
+                        (DiskColorMode::ByCategory, "Por tipo"),
+                    ],
+                );
+            }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             render_options(ui, data, p, actions);
@@ -98,6 +115,9 @@ fn render_header(
             .clicked()
             {
                 actions.push(UiAction::PickDiskFolder);
+            }
+            if inputs.disk_view_mode != DiskViewMode::Map {
+                return;
             }
             let Some(tree) = map else {
                 return;
@@ -142,8 +162,17 @@ fn render_options(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut 
 }
 
 /// Drives of the computer, followed by the folders mapped on their own.
-fn render_places(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut Vec<UiAction>) {
+/// In Map mode clicking selects the single active map; in Duplicates mode clicking toggles
+/// any combination of drives/folders to compare together.
+fn render_places(
+    ui: &mut egui::Ui,
+    data: &AppData,
+    mode: DiskViewMode,
+    p: &Palette,
+    actions: &mut Vec<UiAction>,
+) {
     const GAP: f32 = 8.0;
+    let multi_select = mode == DiskViewMode::Duplicates;
     let target = data.disk_scan_target.as_deref().map(disk_cache_key);
     let active = if data.disk_scan_blocking() {
         target.clone()
@@ -162,6 +191,48 @@ fn render_places(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut V
     if count == 0 {
         return;
     }
+
+    if multi_select {
+        let selected_count = data
+            .disk_drives
+            .iter()
+            .filter(|d| {
+                data.dup_selected_roots
+                    .contains(&disk_cache_key(Path::new(&d.root)))
+            })
+            .count()
+            + folders
+                .iter()
+                .filter(|t| data.dup_selected_roots.contains(&disk_cache_key(&t.root_path)))
+                .count();
+        hrow(ui, 22.0, |ui| {
+            ui.label(
+                RichText::new("Escolha onde procurar cópias repetidas")
+                    .font(font_body(12.0))
+                    .color(p.text_secondary),
+            );
+            let badge_color = if selected_count == 0 {
+                (p.warn, p.warn_soft)
+            } else {
+                (p.accent, p.accent_soft)
+            };
+            let chosen = if count == 1 {
+                format!("{selected_count} de 1 local")
+            } else {
+                format!("{selected_count} de {count} locais")
+            };
+            semantic_badge(ui, None, &chosen, badge_color.0, badge_color.1);
+            if count > 1 && selected_count < count {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if small_button(ui, p, "Selecionar todos").clicked() {
+                        actions.push(UiAction::SelectAllDuplicateDrives);
+                    }
+                });
+            }
+        });
+        ui.add_space(4.0);
+    }
+
     let total = ui.available_width();
     let per_row = (((total + GAP) / (190.0 + GAP)) as usize).clamp(1, count);
     let width = ((total + GAP) / per_row as f32 - GAP).floor().min(270.0);
@@ -169,10 +240,22 @@ fn render_places(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut V
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::splat(GAP);
         for drive in &data.disk_drives {
-            let key = drive.root.to_lowercase();
+            let key = disk_cache_key(Path::new(&drive.root));
             let scanning = data.disk_scan_busy && target.as_ref() == Some(&key);
-            let shown = active.as_ref() == Some(&key);
-            let state = if shown {
+            let checked = if multi_select {
+                data.dup_selected_roots.contains(&key)
+            } else {
+                active.as_ref() == Some(&key)
+            };
+            let state = if multi_select {
+                if checked {
+                    "\nSelecionada para buscar duplicados. Clique para desmarcar."
+                } else if data.is_disk_cached(&drive.root) {
+                    "\nClique para incluir na busca de duplicados."
+                } else {
+                    "\nClique para incluir (será mapeada automaticamente ao procurar)."
+                }
+            } else if checked {
                 ""
             } else if scanning {
                 "\nMapeando em segundo plano. Clique para acompanhar."
@@ -191,7 +274,8 @@ fn render_places(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut V
                     format!("{} livres", audit::bytes(drive.free_bytes))
                 },
                 used: Some(used_fraction(drive)),
-                active: shown,
+                active: checked,
+                multi_select,
                 busy: scanning,
                 tooltip: format!(
                     "{} de {} em uso{state}",
@@ -200,22 +284,37 @@ fn render_places(ui: &mut egui::Ui, data: &AppData, p: &Palette, actions: &mut V
                 ),
             };
             if card.show(ui, p, width) {
-                actions.push(UiAction::SelectDisk(PathBuf::from(&drive.root)));
+                if multi_select {
+                    actions.push(UiAction::ToggleDuplicateDrive(PathBuf::from(&drive.root)));
+                } else {
+                    actions.push(UiAction::SelectDisk(PathBuf::from(&drive.root)));
+                }
             }
         }
         for tree in folders {
+            let key = disk_cache_key(&tree.root_path);
+            let checked = if multi_select {
+                data.dup_selected_roots.contains(&key)
+            } else {
+                active.as_ref() == Some(&key)
+            };
             let card = PlaceCard {
                 icon: Icon::Folder,
                 name: tree.node_name(0),
                 detail: "",
                 right: audit::bytes(tree.node(0).map_or(0, |n| n.bytes)),
                 used: None,
-                active: active.as_ref() == Some(&disk_cache_key(&tree.root_path)),
+                active: checked,
+                multi_select,
                 busy: false,
                 tooltip: tree.root_path.to_string_lossy().into_owned(),
             };
             if card.show(ui, p, width) {
-                actions.push(UiAction::SelectDisk(tree.root_path.clone()));
+                if multi_select {
+                    actions.push(UiAction::ToggleDuplicateDrive(tree.root_path.clone()));
+                } else {
+                    actions.push(UiAction::SelectDisk(tree.root_path.clone()));
+                }
             }
         }
     });
@@ -233,6 +332,7 @@ struct PlaceCard<'a> {
     /// Fraction of the drive in use. Folders show their path instead of a bar.
     used: Option<f32>,
     active: bool,
+    multi_select: bool,
     busy: bool,
     tooltip: String,
 }
@@ -241,37 +341,85 @@ impl PlaceCard<'_> {
     fn show(self, ui: &mut egui::Ui, p: &Palette, width: f32) -> bool {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, CARD_HEIGHT), Sense::click());
-        let (bg, border) = if self.active {
-            (p.surface_active, p.border_strong)
-        } else if response.hovered() {
-            (p.surface_hover, p.border)
+        let ctx = ui.ctx();
+        let hover = motion::hover(ctx, response.id, response.hovered() && !self.active);
+        let on = motion::toggle(ctx, response.id.with("selected"), self.active, motion::FAST);
+
+        // Like the thumb of a segmented control: the chosen place is a raised card with a soft
+        // shadow, the others lie flat on the canvas with an outline that says they can be
+        // clicked. No color: selection is not a status.
+        let raised = if is_light(p) {
+            p.surface_raised
         } else {
-            (p.surface, p.border)
+            mix(p.surface, p.text_primary, 0.10)
         };
+        let flat_hover = mix(Color32::TRANSPARENT, mix(p.canvas, p.text_primary, 0.05), hover);
+        if on > 0.0 {
+            let shadow = p.card_shadow();
+            ui.painter().add(
+                egui::Shadow {
+                    color: shadow.color.gamma_multiply(on),
+                    ..shadow
+                }
+                .as_shape(rect, CornerRadius::same(12)),
+            );
+        }
         ui.painter().rect(
             rect,
-            CornerRadius::same(9),
-            bg,
-            Stroke::new(1.0_f32, border),
+            CornerRadius::same(12),
+            mix(flat_hover, raised, on),
+            Stroke::new(
+                1.0_f32,
+                // Hairline on the flat cards, a firmer edge on the chosen one.
+                mix(p.border, p.border_strong, 0.05 + 0.2 * hover + 0.8 * on),
+            ),
             egui::StrokeKind::Inside,
         );
 
-        let top = rect.top() + 18.0;
-        let ink = if self.active { p.text_primary } else { p.text_secondary };
-        let icon = Rect::from_center_size(pos2(rect.left() + 19.0, top), Vec2::splat(15.0));
-        paint_icon(ui.painter(), icon, self.icon, ink);
+        let top = rect.top() + 19.0;
+        let badge = Rect::from_center_size(pos2(rect.left() + 22.0, top), Vec2::splat(24.0));
+        if self.multi_select {
+            // Round check, as in Photos or Mail when choosing several items.
+            let center = badge.center();
+            ui.painter().circle(
+                center,
+                9.0,
+                mix(Color32::TRANSPARENT, p.text_primary, on),
+                Stroke::new(1.25_f32, mix(p.border_strong, p.text_primary, on)),
+            );
+            if on > 0.0 {
+                paint_icon(
+                    ui.painter(),
+                    Rect::from_center_size(center, Vec2::splat(10.0 + 1.0 * on)),
+                    Icon::Check,
+                    raised.gamma_multiply(on),
+                );
+            }
+        } else {
+            ui.painter().rect_filled(
+                badge,
+                CornerRadius::same(7),
+                mix(mix(p.canvas, p.text_primary, 0.07), mix(raised, p.text_primary, 0.06), on),
+            );
+            paint_icon(
+                ui.painter(),
+                badge.shrink(5.0),
+                self.icon,
+                mix(p.text_muted, p.text_primary, on),
+            );
+        }
 
         let right_color = if self.busy { p.accent } else { p.text_muted };
         let right = ui
             .painter()
             .layout_no_wrap(self.right, font_body(12.0), right_color);
-        let right_x = rect.right() - 12.0 - right.size().x;
+        let right_x = rect.right() - 14.0 - right.size().x;
         paint_left_center(ui, pos2(right_x, top), right);
 
-        let left = rect.left() + 34.0;
+        let left = badge.right() + 10.0;
         let end = right_x - 8.0;
         let name = elided(ui, self.name, font_semibold(13.0), p.text_primary, end - left);
-        let detail_x = left + name.size().x + 7.0;
+        let detail_x = left + name.size().x + 6.0;
         paint_left_center(ui, pos2(left, top), name);
         if end - detail_x > 24.0 {
             let detail =
@@ -280,19 +428,21 @@ impl PlaceCard<'_> {
         }
 
         let bottom = Rect::from_min_max(
-            pos2(rect.left() + 12.0, rect.bottom() - 16.0),
-            pos2(rect.right() - 12.0, rect.bottom() - 11.0),
+            pos2(left, rect.bottom() - 15.0),
+            pos2(rect.right() - 14.0, rect.bottom() - 11.0),
         );
         if let Some(used) = self.used {
+            // Gray like the rest of the card; amber or red only when the drive is close to full.
             let color = if used >= 0.95 {
                 p.danger
             } else if used >= 0.85 {
                 p.warn
             } else {
-                p.accent
+                mix(p.text_muted, p.text_secondary, on)
             };
-            let radius = CornerRadius::same(3);
-            ui.painter().rect_filled(bottom, radius, p.border);
+            let radius = CornerRadius::same(2);
+            ui.painter()
+                .rect_filled(bottom, radius, p.text_primary.gamma_multiply(0.09));
             let filled = Vec2::new((bottom.width() * used).max(bottom.height()), bottom.height());
             ui.painter()
                 .rect_filled(Rect::from_min_size(bottom.min, filled), radius, color);
@@ -302,10 +452,15 @@ impl PlaceCard<'_> {
             paint_left_center(ui, bottom.left_center(), path);
         }
 
-        focus_ring(ui, &response, rect, 9);
+        focus_ring(ui, &response, rect, 12);
         response.widget_info(|| {
-            let label = format!("{} {}", self.name, self.detail);
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, self.active, label)
+            let label = format!("{} {}", self.name, self.detail).trim().to_owned();
+            let wt = if self.multi_select {
+                WidgetType::Checkbox
+            } else {
+                WidgetType::SelectableLabel
+            };
+            WidgetInfo::selected(wt, true, self.active, label)
         });
         response
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -457,7 +612,7 @@ impl MapScreen<'_> {
                 actions.push(UiAction::DiskNavigate(parent));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
+                let totals = ui.label(
                     RichText::new(format!(
                         "{}  ·  {}",
                         audit::bytes(node.bytes),
@@ -466,6 +621,20 @@ impl MapScreen<'_> {
                     .font(font_semibold(13.0))
                     .color(p.text_primary),
                 );
+                if self.folder == 0 && self.tree.allocated_bytes > 0 {
+                    let mut tip = format!(
+                        "Tamanho lógico: {}\nAlocado em disco: {}",
+                        audit::bytes(node.bytes),
+                        audit::bytes(self.tree.allocated_bytes),
+                    );
+                    if self.tree.hardlink_saved_bytes > 0 {
+                        tip.push_str(&format!(
+                            "\nCompartilhado por hardlinks NTFS (ex.: WinSxS): {}",
+                            audit::bytes(self.tree.hardlink_saved_bytes)
+                        ));
+                    }
+                    totals.on_hover_text(tip);
+                }
                 if self.folder == 0 {
                     self.render_left_out(ui);
                 } else if node.partial() {
@@ -614,9 +783,10 @@ impl MapScreen<'_> {
         let selected = place.selected.map(row_of);
         // Each folder has its own scroll position, kept for when the user goes back.
         let list = if files_only { "largest" } else { "content" };
+        let root_salt = disk_cache_key(&self.tree.root_path);
         virtual_rows(
             ui,
-            &format!("disk-{list}-{}", self.folder),
+            &format!("disk-{root_salt}-{list}-{}", self.folder),
             ROW_HEIGHT,
             caches.disk_rows.len(),
             f32::INFINITY,
@@ -1016,7 +1186,12 @@ impl MapScreen<'_> {
         match self.fate(id, node, path) {
             Fate::Removable => {
                 let ready = self.data.can_clean();
-                if danger_button(ui, p, Some(Icon::Trash), "Enviar à Lixeira", ready, false)
+                let label = if self.data.permanent_delete {
+                    "Excluir"
+                } else {
+                    "Enviar à Lixeira"
+                };
+                if danger_button(ui, p, Some(Icon::Trash), label, ready, false)
                     .on_hover_text("Você confere e confirma antes")
                     .clicked()
                 {
@@ -1093,7 +1268,17 @@ impl MapScreen<'_> {
         }
         if self.data.can_clean()
             && matches!(self.fate(id, node, &path), Fate::Removable)
-            && menu_item(ui, Some(Icon::Trash), "Enviar à Lixeira", p.danger, p.danger_soft)
+            && menu_item(
+                ui,
+                Some(Icon::Trash),
+                if self.data.permanent_delete {
+                    "Excluir"
+                } else {
+                    "Enviar à Lixeira"
+                },
+                p.danger,
+                p.danger_soft,
+            )
         {
             chosen = Some(recycle_action(node, &path));
         }
@@ -1255,4 +1440,546 @@ fn paint_text(painter: &egui::Painter, clip: Rect, left_center: Pos2, galley: Ar
     painter
         .with_clip_rect(clip.intersect(painter.clip_rect()))
         .galley(pos2(left_center.x, y), galley, Color32::PLACEHOLDER);
+}
+
+fn dup_panel(p: &Palette, margin: egui::Margin) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(margin)
+}
+
+fn short_root_label(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        trimmed.to_owned()
+    } else {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned()
+    }
+}
+
+fn render_duplicates_screen(
+    ui: &mut egui::Ui,
+    data: &AppData,
+    inputs: &mut UiInputs,
+    p: &Palette,
+    actions: &mut Vec<UiAction>,
+) {
+    let report = data.disk_duplicates.as_ref();
+    let mut valid_roots: std::collections::BTreeSet<String> = data
+        .disk_drives
+        .iter()
+        .map(|d| disk_cache_key(Path::new(&d.root)))
+        .collect();
+    for tree in data
+        .disk_tree
+        .iter()
+        .chain(data.disk_cache.values().map(|c| &c.tree))
+    {
+        valid_roots.insert(disk_cache_key(&tree.root_path));
+    }
+    let valid_selected: std::collections::BTreeSet<String> = data
+        .dup_selected_roots
+        .iter()
+        .filter(|k| valid_roots.contains(*k))
+        .cloned()
+        .collect();
+    let selected_count = valid_selected.len();
+    let expected_min = inputs.disk_dup_min_mb.max(1) * 1024 * 1024;
+    let expected_scope = if inputs.disk_dup_include_technical {
+        DuplicateScope::IncludeTechnical
+    } else {
+        DuplicateScope::PersonalFiles
+    };
+    let report_matches_selection = report.is_some_and(|r| {
+        let keys: std::collections::BTreeSet<String> =
+            r.roots.iter().map(|p| disk_cache_key(p)).collect();
+        keys == valid_selected && r.min_bytes == expected_min && r.scope == expected_scope
+    });
+
+    dup_panel(p, egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        hrow(ui, 32.0, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if data.disk_dup_busy {
+                    if secondary_button(ui, p, Some(Icon::Close), "Cancelar", true).clicked() {
+                        actions.push(UiAction::CancelDuplicateScan);
+                    }
+                    let (done, total) = data.disk_dup_progress;
+                    let prog = if total > 0 {
+                        format!("Verificando {done}/{total} (SHA-256)…")
+                    } else if !data.disk_dup_stage.is_empty() {
+                        data.disk_dup_stage.clone()
+                    } else {
+                        "Comparando tamanhos e hardlinks NTFS…".to_owned()
+                    };
+                    ui.add(egui::Spinner::new().size(13.0).color(p.accent));
+                    muted(ui, p, &prog);
+                } else if primary_button(
+                    ui,
+                    p,
+                    Some(Icon::Search),
+                    if report_matches_selection {
+                        "Procurar de novo"
+                    } else {
+                        "Procurar duplicados"
+                    },
+                    !data.cleanup_busy && selected_count > 0,
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::StartDuplicateScan);
+                }
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Arquivos duplicados")
+                            .font(font_semibold(14.5))
+                            .color(p.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    segmented_tabs(
+                        ui,
+                        p,
+                        &mut inputs.disk_dup_min_mb,
+                        &[(1u64, "≥ 1 MB"), (10u64, "≥ 10 MB"), (100u64, "≥ 100 MB")],
+                    );
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+        hrow(ui, 26.0, |ui| {
+            checkbox(
+                ui,
+                p,
+                &mut inputs.disk_dup_include_technical,
+                "Incluir pastas técnicas / AppData (avançado)",
+            )
+            .on_hover_text(
+                "Por padrão o Rastro analisa apenas fotos, vídeos, áudios, documentos, ZIPs/ISOs e instaladores em Downloads/Área de Trabalho, evitando arquivos internos de aplicativos.",
+            );
+            if inputs.disk_dup_include_technical {
+                semantic_badge(
+                    ui,
+                    Some(Icon::AlertTriangle),
+                    "Pode listar arquivos internos de apps",
+                    p.warn,
+                    p.warn_soft,
+                );
+            }
+        });
+
+        if let Some(report) = report {
+            ui.add_space(8.0);
+            let mut active_selected: Vec<PathBuf> = Vec::new();
+            let mut sel_bytes = 0u64;
+            for g in &report.groups {
+                for (_, path) in &g.files {
+                    if data.selected_duplicate_files.contains(path) {
+                        active_selected.push(path.clone());
+                        sel_bytes = sel_bytes.saturating_add(g.size);
+                    }
+                }
+            }
+            let sel_count = active_selected.len();
+
+            hrow(ui, 34.0, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if sel_count > 0 {
+                        let label = if data.permanent_delete {
+                            format!("Excluir {} ({})", sel_count, audit::bytes(sel_bytes))
+                        } else {
+                            format!(
+                                "Enviar {} à Lixeira ({})",
+                                sel_count,
+                                audit::bytes(sel_bytes)
+                            )
+                        };
+                        if danger_button(
+                            ui,
+                            p,
+                            Some(Icon::Trash),
+                            &label,
+                            !data.disk_dup_busy && data.can_clean(),
+                            true,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::PrepareCleanup(
+                                active_selected
+                                    .into_iter()
+                                    .map(CleanupItemSpec::SingleFile)
+                                    .collect(),
+                            ));
+                        }
+                        if secondary_button(ui, p, None, "Limpar seleção", true).clicked() {
+                            actions.push(UiAction::ClearDuplicateSelection);
+                        }
+                    } else if !report.groups.is_empty()
+                        && secondary_button(
+                            ui,
+                            p,
+                            Some(Icon::Check),
+                            "Selecionar excedentes (mantém 1 cópia)",
+                            !data.disk_dup_busy,
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::SelectRedundantDuplicates);
+                    }
+
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  ·  {} recuperáveis",
+                                count_of(report.groups.len(), "grupo", "grupos"),
+                                audit::bytes(report.total_reclaimable_bytes),
+                            ))
+                            .font(font_semibold(13.0))
+                            .color(p.text_primary),
+                        );
+                        let scanned_labels: String = report
+                            .roots
+                            .iter()
+                            .map(|r| short_root_label(r))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if !report_matches_selection && !scanned_labels.is_empty() {
+                            semantic_badge(
+                                ui,
+                                None,
+                                &format!("Mostrando {scanned_labels} · clique em Procurar"),
+                                p.warn,
+                                p.warn_soft,
+                            );
+                        } else if !scanned_labels.is_empty() {
+                            semantic_badge(
+                                ui,
+                                None,
+                                &scanned_labels,
+                                p.text_secondary,
+                                p.input_bg,
+                            );
+                        }
+                        if report.hardlinks_skipped > 0 {
+                            semantic_badge(
+                                ui,
+                                Some(Icon::ShieldCheck),
+                                &count_of(
+                                    report.hardlinks_skipped,
+                                    "hardlink ignorado",
+                                    "hardlinks ignorados",
+                                ),
+                                p.accent,
+                                p.accent_soft,
+                            );
+                        }
+                        if report.scope == DuplicateScope::PersonalFiles
+                            && report.technical_skipped > 0
+                        {
+                            muted(
+                                ui,
+                                p,
+                                &format!(
+                                    "{} · {} ms",
+                                    count_of(
+                                        report.technical_skipped,
+                                        "técnico oculto",
+                                        "técnicos ocultos",
+                                    ),
+                                    report.elapsed_ms
+                                ),
+                            );
+                        } else {
+                            muted(
+                                ui,
+                                p,
+                                &format!(
+                                    "≥ {} · {} ms",
+                                    audit::bytes(report.min_bytes),
+                                    report.elapsed_ms
+                                ),
+                            );
+                        }
+                    });
+                });
+            });
+        }
+    });
+
+    ui.add_space(10.0);
+
+    if data.disk_dup_busy && report.is_none() {
+        empty_state(
+            ui,
+            p,
+            Icon::Search,
+            "Verificando arquivos duplicados…",
+            "Agrupa por tamanho exato nos discos selecionados, descarta hardlinks NTFS e confirma cada cópia com SHA-256 em paralelo.",
+        );
+        return;
+    }
+
+    let Some(report) = report else {
+        let desc = if selected_count == 0 {
+            "Clique em um ou mais discos acima para selecionar onde procurar cópias repetidas."
+        } else {
+            "Clique nos discos acima para combinar as unidades que deseja comparar. Por padrão analisa apenas arquivos pessoais (fotos, vídeos, áudios, documentos, ZIPs/ISOs e instaladores em Downloads), ignorando AppData, sistema, programas instalados e hardlinks NTFS."
+        };
+        empty_state(
+            ui,
+            p,
+            Icon::Copy,
+            "Encontre cópias repetidas com segurança",
+            desc,
+        );
+        return;
+    };
+
+    if report.groups.is_empty() {
+        let kind_desc = if report.scope == DuplicateScope::PersonalFiles {
+            "cópias pessoais idênticas"
+        } else {
+            "cópias idênticas"
+        };
+        empty_state(
+            ui,
+            p,
+            Icon::ShieldCheck,
+            "Nenhum arquivo duplicado encontrado",
+            &format!(
+                "Não há {kind_desc} ≥ {} nos locais selecionados.",
+                audit::bytes(report.min_bytes)
+            ),
+        );
+        return;
+    }
+
+    search_input(
+        ui,
+        p,
+        &mut inputs.disk_dup_filter,
+        "Filtrar por nome ou caminho (Ctrl+F)",
+        egui::Id::new("disk-dup-filter"),
+        inputs.focus_search,
+    );
+    ui.add_space(8.0);
+
+    let needle = inputs.disk_dup_filter.trim().to_lowercase();
+    let visible_groups: Vec<_> = report
+        .groups
+        .iter()
+        .filter(|g| {
+            needle.is_empty()
+                || g.files
+                    .iter()
+                    .any(|(_, path)| path.to_string_lossy().to_lowercase().contains(&needle))
+        })
+        .collect();
+
+    if visible_groups.is_empty() {
+        empty_state(ui, p, Icon::Search, "Nada corresponde ao filtro", "");
+        return;
+    }
+
+    const COLLAPSED_COPIES: usize = 3;
+    egui::ScrollArea::vertical()
+        .id_salt("disk-duplicates-scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            for group in visible_groups.iter().take(200) {
+                let all_selected = group
+                    .files
+                    .iter()
+                    .all(|(_, path)| data.selected_duplicate_files.contains(path));
+                let expanded = data.expanded_dup_groups.contains(&group.hash_prefix);
+                let show_count = if expanded || group.files.len() <= COLLAPSED_COPIES {
+                    group.files.len()
+                } else {
+                    COLLAPSED_COPIES
+                };
+                let border = if all_selected { p.warn } else { p.border };
+
+                crate::ui::components::card(p, egui::Margin::symmetric(14, 12))
+                    .stroke(Stroke::new(1.0_f32, border))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        hrow(ui, 24.0, |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("SHA-256 {}", group.hash_prefix))
+                                            .font(font_mono(11.0))
+                                            .color(p.text_muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}  ×  {} cópias",
+                                                    audit::bytes(group.size),
+                                                    group.files.len()
+                                                ))
+                                                .font(font_semibold(13.5))
+                                                .color(p.text_primary),
+                                            );
+                                            semantic_badge(
+                                                ui,
+                                                None,
+                                                &format!(
+                                                    "{} recuperáveis",
+                                                    audit::bytes(group.reclaimable_bytes)
+                                                ),
+                                                p.accent,
+                                                p.accent_soft,
+                                            );
+                                            if all_selected {
+                                                semantic_badge(
+                                                    ui,
+                                                    Some(Icon::AlertTriangle),
+                                                    "Todas as cópias marcadas",
+                                                    p.warn,
+                                                    p.warn_soft,
+                                                );
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        for (copy_idx, (_, path)) in group.files.iter().take(show_count).enumerate()
+                        {
+                            let is_sel = data.selected_duplicate_files.contains(path);
+                            hrow(ui, 26.0, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            Icon::Trash,
+                                            if data.permanent_delete {
+                                                "Excluir só esta cópia"
+                                            } else {
+                                                "Enviar só esta cópia à Lixeira"
+                                            },
+                                            !data.disk_dup_busy && data.can_clean(),
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::PrepareCleanup(vec![
+                                                CleanupItemSpec::SingleFile(path.clone()),
+                                            ]));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            p,
+                                            Icon::FolderOpen,
+                                            "Abrir pasta no Explorador",
+                                            true,
+                                        )
+                                        .clicked()
+                                            && let Some(parent) = path.parent()
+                                        {
+                                            actions.push(UiAction::OpenPath(parent.to_path_buf()));
+                                        }
+                                        if icon_button(ui, p, Icon::Map, "Mostrar no mapa", true)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::JumpToDiskPath(path.clone()));
+                                        }
+
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                let mut chk = is_sel;
+                                                if checkbox(ui, p, &mut chk, "").clicked() {
+                                                    actions.push(UiAction::ToggleSelectDuplicate(
+                                                        path.clone(),
+                                                    ));
+                                                }
+                                                // Fixed column, so every path starts at the same x.
+                                                let (slot, _) = ui.allocate_exact_size(
+                                                    Vec2::new(58.0, 20.0),
+                                                    Sense::hover(),
+                                                );
+                                                if copy_idx == 0 {
+                                                    let tag = ui.painter().layout_no_wrap(
+                                                        "Manter".to_owned(),
+                                                        font_semibold(11.0),
+                                                        p.accent,
+                                                    );
+                                                    let pill = Rect::from_min_size(
+                                                        slot.min,
+                                                        Vec2::new(tag.size().x + 16.0, 20.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        pill,
+                                                        CornerRadius::same(10),
+                                                        p.accent_soft,
+                                                    );
+                                                    paint_left_center(
+                                                        ui,
+                                                        pos2(pill.left() + 8.0, pill.center().y),
+                                                        tag,
+                                                    );
+                                                }
+                                                let p_str = path.to_string_lossy();
+                                                let galley = elided_path(
+                                                    ui,
+                                                    &p_str,
+                                                    font_mono(12.0),
+                                                    p.text_primary,
+                                                    ui.available_width(),
+                                                );
+                                                ui.label(galley).on_hover_text(p_str.as_ref());
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+                        }
+
+                        if group.files.len() > COLLAPSED_COPIES {
+                            ui.add_space(2.0);
+                            let toggle_label = if expanded {
+                                "Recolher cópias".to_owned()
+                            } else {
+                                format!(
+                                    "Mostrar todas as {} cópias (+{})",
+                                    group.files.len(),
+                                    group.files.len() - COLLAPSED_COPIES
+                                )
+                            };
+                            if link_button(ui, p, &toggle_label).clicked() {
+                                actions.push(UiAction::ToggleExpandDuplicateGroup(
+                                    group.hash_prefix.clone(),
+                                ));
+                            }
+                        }
+                    });
+            }
+            if visible_groups.len() > 200 {
+                muted(
+                    ui,
+                    p,
+                    &format!(
+                        "Mostrando os 200 maiores grupos de {}. Use o filtro acima para refinar.",
+                        visible_groups.len()
+                    ),
+                );
+            }
+        });
 }

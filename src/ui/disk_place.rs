@@ -117,7 +117,7 @@ pub struct DiskRow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::disk_map::tests::tree_of;
+    use crate::disk_map::tree_of;
     use std::path::Path;
 
     fn sample() -> DiskTree {
