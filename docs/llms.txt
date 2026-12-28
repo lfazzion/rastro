@@ -8,7 +8,7 @@
 - Página: https://lfazzion.github.io/rastro/
 - Código e problemas: https://github.com/lfazzion/rastro
 - Mudanças por versão: https://github.com/lfazzion/rastro/blob/main/CHANGELOG.md
-- Versão atual: 0.3.0. Requer Windows 10 ou 11, 64 bits. Não usa a internet.
+- Versão atual: 0.3.1. Requer Windows 10 ou 11, 64 bits. Não usa a internet.
 
 ## Quando usar
 
@@ -29,14 +29,21 @@ Nada é removido pelos comandos de consulta. Todos aceitam `--json` em qualquer 
 | `Rastro.exe programas [--busca TEXTO]` | Programas instalados, do maior para o menor, com pasta e chave |
 | `Rastro.exe sobras` | Pastas deixadas por programas desinstalados, com avaliação `provavel` ou `revisar` |
 | `Rastro.exe caches` | Caches seguros, Lixeira e Downloads, e como limpar cada um |
-| `Rastro.exe disco [PASTA] [--profundidade N] [--arquivos] [--ext log,tmp] [--min-mb N]` | O que ocupa espaço; sem PASTA, lista as unidades |
+| `Rastro.exe disco [PASTA...] [--profundidade N] [--arquivos] [--ext log,tmp] [--min-mb N]` | O que ocupa espaço; sem PASTA, lista as unidades |
+| `Rastro.exe disco PASTA --pastas build,target,node_modules` | Pastas com esses nomes exatos, com o tamanho de cada uma; a que está dentro de outra encontrada conta só na de fora |
+| `Rastro.exe disco PASTA --mais-antigo-que 180` | Arquivos que não mudaram nesse número de dias; com `--pastas`, só as pastas em que nada mudou |
 | `Rastro.exe duplicados [PASTA...] [--min-mb N]` | Arquivos iguais, conferidos por SHA-256, com a cópia recomendada |
 | `Rastro.exe registro [--busca TEXTO]` | Entradas mortas do Registro, ou tudo o que existe de um programa |
 | `Rastro.exe analisar "PROGRAMA"` | O que um programa instalado tem no disco e no Registro |
 | `Rastro.exe desinstalar "PROGRAMA" [--aguardar]` | Salva a análise e abre o desinstalador oficial; com `--aguardar`, espera e lista o que ficou |
 | `Rastro.exe desinstalar "PROGRAMA" --conferir` | Depois do desinstalador, lista as sobras daquele programa |
 | `Rastro.exe historico` | Remoções registradas e análises salvas |
+| `Rastro.exe instalar-comando [--desfazer]` | Copia o programa para `%LOCALAPPDATA%\Rastro\bin` e põe a pasta no PATH do usuário; só com o pedido do usuário |
 | `Rastro.exe ajuda` | Todas as opções |
+
+Se `rastro` já responde no terminal (ou existe `%LOCALAPPDATA%\Rastro\bin\Rastro.exe`), use-o em vez de procurar o arquivo.
+
+Em `--pastas` e `--ext`, escreva os nomes sem espaço depois da vírgula: `--pastas build,target`.
 
 ## Remover com segurança (duas etapas)
 
@@ -49,6 +56,9 @@ Pastas do Windows, de programas instalados e com saves de jogos (sem `--incluir-
 
 - Códigos de saída: 0 certo (inclusive "nada a fazer"), 1 erro, 2 uso inválido, 3 só parte do plano foi removida.
 - Toda resposta JSON traz `versao_esquema`. Toda saída diferente de 0 traz `codigo` e `erro`.
+- Buscas em `disco` (`--busca`, `--ext`, `--min-mb`, `--pastas`, `--mais-antigo-que`) trazem `total_encontrados` e `bytes_encontrados`, de tudo o que foi achado, mesmo quando `--limite` corta a lista (`truncado`).
+- `disco` com várias pastas responde `{"resultados":[...]}`, um item por pasta, na ordem pedida; com uma pasta, o próprio item.
+- `modificada` em `disco` é a última mudança do arquivo; numa pasta, a do arquivo mais novo dentro dela; `null` se não há. Data antiga não quer dizer sem uso: jogos e programas são lidos sem mudar.
 - JSON em ASCII (acentos como `\u00e7`), legível em qualquer code page. Tamanhos em bytes, datas em segundos Unix.
 - Texto para um programa sai em colunas separadas por tabulação; no terminal, alinhado. Progresso só aparece num terminal.
 - Mapas de disco ficam salvos e valem por padrão 10 a 30 minutos (`--max-idade MIN`); `--atualizar` lê de novo.
