@@ -4,7 +4,7 @@
 
 use super::{
     Options,
-    commands::{obtain_map, resolve_folder},
+    commands::{obtain_maps, resolve_folder},
     output::{self, Align, CliError, Progress},
     remove,
 };
@@ -56,36 +56,13 @@ fn duplicates_inner(folders: &[PathBuf], options: &Options) -> Result<(String, i
         }
     }
 
-    // Load each covering map at most once: multiple subfolders on `C:` share one `C.mapa`.
-    let mut trees: Vec<DiskTree> = Vec::new();
-    let mut target_specs: Vec<(usize, NodeId)> = Vec::new();
-    for root in &roots {
-        let root_str = root.to_string_lossy();
-        if let Some((idx, node_id)) = trees.iter().enumerate().find_map(|(i, t)| {
-            audit::inside(&root_str, &t.root_path.to_string_lossy())
-                .then(|| t.find_path(root).map(|id| (i, id)))
-                .flatten()
-        }) {
-            target_specs.push((idx, node_id));
-            continue;
-        }
-        let (tree, _) = obtain_map(root, options, false)?;
-        let node_id = tree
-            .find_path(root)
-            .ok_or_else(|| format!("\"{}\" não está no mapa.", root.display()))?;
-        let idx = trees.len();
-        trees.push(tree);
-        target_specs.push((idx, node_id));
-    }
-    let targets: Vec<(&DiskTree, NodeId)> = target_specs
-        .iter()
-        .map(|&(idx, node_id)| (&trees[idx], node_id))
-        .collect();
+    let (maps, places) = obtain_maps(&roots, options)?;
+    let targets: Vec<(&DiskTree, NodeId)> = places.iter().map(|&(map, id)| (&maps[map].0, id)).collect();
 
     let installed_roots: Vec<String> = audit::installed()
         .into_iter()
-        .filter(|a| !a.stale && !a.location.trim().is_empty())
-        .map(|a| a.location)
+        .filter(|a| !a.stale)
+        .flat_map(|a| a.folders().map(str::to_owned).collect::<Vec<_>>())
         .collect();
     let scope = if options.technical {
         DuplicateScope::IncludeTechnical

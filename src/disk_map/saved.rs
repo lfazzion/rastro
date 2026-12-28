@@ -2,7 +2,7 @@
 //! the file in a fraction of a second instead of reading the disk again (7 s for a whole drive).
 //!
 //! A map is the tree exactly as it is in memory, compressed: an uncompressed header with the place
-//! and the date, so choosing a map does not open the others, then the three arrays of the tree.
+//! and the date, so choosing a map does not open the others, then the four arrays of the tree.
 //! Every number is checked when reading, so a damaged file is skipped, never trusted.
 
 use super::{DiskNode, DiskTree, NO_PARENT, NodeId};
@@ -22,11 +22,12 @@ use std::{
 };
 
 const MAGIC: &[u8; 12] = b"RASTRO-MAPA\n";
-const VERSION: u32 = 1;
+/// 2: dates of the files. A map of another version is not read, and the next save clears it.
+const VERSION: u32 = 2;
 const EXTENSION: &str = "mapa";
 /// Maps of folders kept, besides one per drive; the oldest go first. A drive with 800 thousand
 /// items takes about 14 MB.
-const KEEP_FOLDERS: usize = 4;
+const KEEP_FOLDERS: usize = 12;
 /// Older maps are deleted: they no longer describe the disk.
 const MAX_KEPT_AGE: u64 = 30 * 86_400;
 /// A map read less than this long ago is used as it is; an older one is shown while the disk is
@@ -472,6 +473,13 @@ impl DiskTree {
             body.write_all(&chunk)?;
         }
         body.write_all(self.names.as_bytes())?;
+        for dates in self.modified.chunks(16 * 1024) {
+            chunk.clear();
+            for date in dates {
+                chunk.extend_from_slice(&date.to_le_bytes());
+            }
+            body.write_all(&chunk)?;
+        }
         body.finish()?.flush()
     }
 
@@ -484,7 +492,7 @@ impl DiskTree {
         let nodes_len = read_u32(&mut body)? as usize;
         let children_len = read_u32(&mut body)? as usize;
         let names_len = read_u32(&mut body)? as usize;
-        let total = (nodes_len * NODE_BYTES + children_len * 4 + names_len) as u64;
+        let total = (nodes_len * (NODE_BYTES + 4) + children_len * 4 + names_len) as u64;
         if nodes_len == 0 || total > MAX_TREE_BYTES {
             return Err(invalid("tamanho"));
         }
@@ -524,15 +532,19 @@ impl DiskTree {
             (&mut body).take(len as u64).read_to_end(&mut out)?;
             if out.len() == len { Ok(out) } else { Err(invalid("fim inesperado")) }
         };
-        let raw = read_exactly(children_len * 4)?;
-        let children: Vec<NodeId> = raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let numbers = |raw: Vec<u8>| -> Vec<u32> {
+            raw.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+        };
+        let children: Vec<NodeId> = numbers(read_exactly(children_len * 4)?);
         let names = String::from_utf8(read_exactly(names_len)?).map_err(|_| invalid("nomes"))?;
+        let modified = numbers(read_exactly(nodes_len * 4)?);
 
         let tree = Self {
             root_path,
             nodes,
             children,
             names,
+            modified,
             volume_used_bytes: (flag[0] != 0).then_some(used),
             allocated_bytes,
             hardlink_saved_bytes,
@@ -620,6 +632,8 @@ mod tests {
         assert_eq!(back.nodes.len(), tree.nodes.len());
         assert_eq!(back.names, tree.names);
         assert_eq!(back.children, tree.children);
+        assert_eq!(back.modified, tree.modified);
+        assert!(back.modified(0).is_some());
         let saves = back.find_path(&root.join("Jogos").join("Salvos").join("ação.sav")).unwrap();
         assert_eq!(back.node(saves).unwrap().bytes, tree.node(saves).unwrap().bytes);
         assert_eq!(back.node(0).unwrap().files, 3);

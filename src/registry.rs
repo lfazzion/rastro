@@ -2634,8 +2634,8 @@ pub fn scan_dead_references(
     let drives = DriveStatusCache::detect();
     let installed_roots: Vec<String> = apps
         .iter()
-        .filter(|a| !a.stale && !a.location.trim().is_empty())
-        .map(|a| audit::clean_path_str(&a.location))
+        .filter(|a| !a.stale)
+        .flat_map(|a| a.folders().map(audit::clean_path_str))
         .filter(|loc| audit::useful_direct(loc))
         .collect();
     let total_steps = 4;

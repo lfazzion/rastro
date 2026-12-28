@@ -53,7 +53,7 @@ Get-FileHash .\Rastro-windows-x64.zip
 - Nada é removido sem confirmação, e jogos salvos exigem uma confirmação a mais.
 - Antes de remover, o Rastro confere de novo se a pasta mudou, se é um link para outro lugar e se pertence a um programa instalado.
 - Pastas do Windows e pastas amplas, como Documentos e AppData, são bloqueadas.
-- O Registro só é alterado quando você limpa uma entrada, e sempre com backup antes. As entradas do computador (HKLM) pedem permissão de administrador só nessa hora; o que foi encontrado também pode ser exportado para revisão.
+- O Registro só é alterado quando você limpa uma entrada, e sempre com backup antes, ou quando você pede `instalar-comando`, que só mexe no PATH do seu usuário. As entradas do computador (HKLM) pedem permissão de administrador só nessa hora; o que foi encontrado também pode ser exportado para revisão.
 - O programa não usa a internet.
 
 A lista é uma estimativa. O selo **Revisar** marca os casos com mais risco de engano: saves, uso recente ou nome parecido com o de algo instalado.
@@ -62,7 +62,7 @@ A lista é uma estimativa. O selo **Revisar** marca os casos com mais risco de e
 
 Análises, itens ignorados, preferências, mapas de disco, backups do Registro e planos de remoção ficam em `%LOCALAPPDATA%\Rastro`. Para usar o Rastro de modo portátil, crie uma pasta chamada `dados` ao lado do `Rastro.exe`.
 
-Para remover o Rastro, apague o `Rastro.exe` e essa pasta.
+Para remover o Rastro, apague o `Rastro.exe` e essa pasta. Se usou `instalar-comando`, rode antes `Rastro.exe instalar-comando --desfazer`.
 
 ## Atalhos
 
@@ -85,7 +85,9 @@ O mesmo `Rastro.exe` responde a comandos no terminal, em scripts e para agentes.
 | `Rastro.exe programas` | Lista os programas instalados, do maior para o menor |
 | `Rastro.exe sobras` | Lista as pastas deixadas por programas desinstalados |
 | `Rastro.exe caches` | Mostra caches, Lixeira e Downloads, e como limpar cada um |
-| `Rastro.exe disco C:\` | Mostra o que ocupa espaço na pasta ou unidade |
+| `Rastro.exe disco C:\` | Mostra o que ocupa espaço na pasta ou unidade; aceita várias |
+| `Rastro.exe disco C:\Projetos --pastas build,target` | Acha as pastas com esses nomes e mostra o tamanho de cada uma |
+| `Rastro.exe disco C:\Projetos --mais-antigo-que 180` | Lista os arquivos que não mudaram nesse número de dias |
 | `Rastro.exe duplicados` | Lista arquivos iguais, com o conteúdo conferido |
 | `Rastro.exe registro` | Lista entradas do Registro de programas ou arquivos que não existem mais |
 | `Rastro.exe registro --limpar-hkcu` | Prepara um plano de limpeza das entradas do usuário (HKCU) |
@@ -96,6 +98,7 @@ O mesmo `Rastro.exe` responde a comandos no terminal, em scripts e para agentes.
 | `Rastro.exe remover CAMINHO` | Confere o item e prepara um plano de remoção, sem remover nada |
 | `Rastro.exe remover --conteudo PASTA` | O mesmo para o que há dentro da pasta, como a Temp |
 | `Rastro.exe remover --confirmar ID` | Confere tudo de novo e envia o plano para a Lixeira |
+| `Rastro.exe instalar-comando` | Copia o Rastro para uma pasta no PATH do usuário, para chamar só `rastro`; `--desfazer` volta atrás |
 
 A remoção pela linha de comando segue as mesmas regras da janela e vai sempre para a Lixeira, mesmo com a exclusão permanente ligada. Pastas com saves de jogos só entram no plano com `--incluir-saves`. Um plano vale por 15 minutos e uma vez só, e o que mudou depois dele é recusado. A limpeza do Registro pela linha de comando só alcança as entradas do usuário (HKCU), mostradas no plano, e salva um backup antes; as do computador (HKLM) ficam com a janela. O espaço só é liberado quando a Lixeira é esvaziada. Com a janela aberta, ela tira das listas o que foi removido assim que volta a ficar em foco.
 

@@ -276,6 +276,9 @@ pub struct DiskTree {
     children: Vec<NodeId>,
     /// Contiguous UTF-8 name buffer indexed by `DiskNode::name_start` (1 heap allocation).
     names: String,
+    /// Last change of each node, in Unix seconds, 0 when unknown: of a folder, the one of the newest
+    /// file inside it. Apart from the nodes, which keep their 32 bytes.
+    modified: Vec<u32>,
     pub volume_used_bytes: Option<u64>,
     /// Actual allocated space on disk across scanned files, deduplicated by NTFS `FileId`.
     pub allocated_bytes: u64,
@@ -321,12 +324,18 @@ impl DiskTree {
         self.children.get(start..end).unwrap_or(&[])
     }
 
-    /// Approximate resident heap memory of the entire tree (3 flat buffers).
+    /// Last change of a file or, for a folder, of the newest file inside it, in Unix seconds.
+    pub fn modified(&self, id: NodeId) -> Option<u64> {
+        self.modified.get(id as usize).filter(|&&at| at > 0).map(|&at| u64::from(at))
+    }
+
+    /// Approximate resident heap memory of the entire tree (4 flat buffers).
     #[cfg(test)]
     pub fn memory_bytes(&self) -> usize {
         self.nodes.capacity() * std::mem::size_of::<DiskNode>()
             + self.children.capacity() * std::mem::size_of::<NodeId>()
             + self.names.capacity()
+            + self.modified.capacity() * std::mem::size_of::<u32>()
     }
 
     /// Reconstructs the full Windows path of `id` on demand without storing full paths per node.
@@ -461,86 +470,68 @@ impl DiskTree {
     }
 
     /// Files below `folder` matching `needle` (substring of filename, case-insensitive, empty = any),
-    /// `exts` (lowercase extensions without leading dot, empty = any), and `bytes >= min_bytes`.
-    /// Returned largest first (deterministic tie-break), truncated to `limit` when `limit > 0`.
+    /// `exts` (lowercase extensions without leading dot, empty = any), `bytes >= min_bytes` and, with
+    /// `before`, last changed before that moment. All of them, so the caller can tell the totals, largest first.
     pub fn search_files(
         &self,
         folder: NodeId,
         needle: &str,
         exts: &[String],
         min_bytes: u64,
-        limit: usize,
+        before: Option<u64>,
     ) -> Vec<(NodeId, u64)> {
-        let Some(root) = self.node(folder) else {
-            return Vec::new();
-        };
-        if !root.is_dir() || root.bytes < min_bytes {
-            return Vec::new();
-        }
-        let matches_filters = |name: &str| -> bool {
+        self.search(folder, min_bytes, before, |node, name| {
             let ext_ok = exts.is_empty()
                 || name.rsplit_once('.').is_some_and(|(stem, ext)| {
                     !stem.is_empty()
                         && !ext.is_empty()
                         && exts.iter().any(|want| same_name(ext, want))
                 });
-            ext_ok && (needle.is_empty() || contains_text(name, needle))
-        };
+            !node.is_dir() && ext_ok && contains_text(name, needle)
+        })
+    }
 
-        // Children are sorted by size descending; push reversed so largest subtrees pop first.
-        let mut stack: Vec<NodeId> = self.children_of(folder).iter().rev().copied().collect();
+    /// Folders below `folder` with one of these exact names (ignoring case) and at least
+    /// `min_bytes`, largest first. One inside another is part of the outer one, not counted twice.
+    /// With `before`, only those where no file changed since then; a folder read only in part may
+    /// hide a newer file, so it does not count as old.
+    pub fn search_folders(
+        &self,
+        folder: NodeId,
+        names: &[String],
+        min_bytes: u64,
+        before: Option<u64>,
+    ) -> Vec<(NodeId, u64)> {
+        self.search(folder, min_bytes, before, |node, name| {
+            node.is_dir() && names.iter().any(|want| same_name(name, want))
+        })
+    }
 
-        if limit > 0 {
-            // Max-heap on `(Reverse(bytes), id)` keeps the worst accepted entry at the top
-            // (smallest `bytes`, breaking ties by largest `id`). `into_sorted_vec` then yields
-            // `(bytes DESC, id ASC)` directly.
-            let mut top: BinaryHeap<(Reverse<u64>, NodeId)> =
-                BinaryHeap::with_capacity(limit.min(4096));
-            while let Some(id) = stack.pop() {
-                let Some(node) = self.node(id) else {
-                    continue;
-                };
-                if node.bytes < min_bytes {
-                    continue;
-                }
-                if top.len() >= limit
-                    && let Some(&(Reverse(min_kept), max_kept_id)) = top.peek()
-                    && (node.bytes < min_kept
-                        || (!node.is_dir() && node.bytes == min_kept && id >= max_kept_id))
-                {
-                    continue;
-                }
-                if node.is_dir() {
-                    stack.extend(self.children_of(id).iter().rev().copied());
-                } else if matches_filters(self.node_name(id)) {
-                    top.push((Reverse(node.bytes), id));
-                    if top.len() > limit {
-                        top.pop();
-                    }
-                }
+    /// Items below `folder` that match, largest first; what is inside a match is not looked at.
+    fn search(
+        &self,
+        folder: NodeId,
+        min_bytes: u64,
+        before: Option<u64>,
+        matches: impl Fn(&DiskNode, &str) -> bool,
+    ) -> Vec<(NodeId, u64)> {
+        let mut found: Vec<(NodeId, u64)> = Vec::new();
+        let mut stack: Vec<NodeId> = self.children_of(folder).to_vec();
+        while let Some(id) = stack.pop() {
+            // A folder smaller than the minimum cannot hold a larger item.
+            let Some(node) = self.node(id).filter(|n| n.bytes >= min_bytes) else {
+                continue;
+            };
+            let old_enough = before
+                .is_none_or(|before| !node.partial() && self.modified(id).is_some_and(|at| at < before));
+            if old_enough && matches(node, self.node_name(id)) {
+                found.push((id, node.bytes));
+            } else if node.is_dir() {
+                stack.extend_from_slice(self.children_of(id));
             }
-            top.into_sorted_vec()
-                .into_iter()
-                .map(|(Reverse(bytes), id)| (id, bytes))
-                .collect()
-        } else {
-            let mut results: Vec<(NodeId, u64)> = Vec::new();
-            while let Some(id) = stack.pop() {
-                let Some(node) = self.node(id) else {
-                    continue;
-                };
-                if node.bytes < min_bytes {
-                    continue;
-                }
-                if node.is_dir() {
-                    stack.extend(self.children_of(id).iter().rev().copied());
-                } else if matches_filters(self.node_name(id)) {
-                    results.push((id, node.bytes));
-                }
-            }
-            results.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            results
         }
+        found.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        found
     }
 
     /// Detaches `node_id` after removal, updating ancestor totals in place without rescanning.
@@ -589,6 +580,12 @@ impl DiskTree {
                 None
             };
             self.sort_children(anc);
+            self.modified[anc as usize] = self
+                .children_of(anc)
+                .iter()
+                .map(|&child| self.modified[child as usize])
+                .max()
+                .unwrap_or(0);
             cur = next;
         }
         self.allocated_bytes = self.allocated_bytes.saturating_sub(removed_bytes);
@@ -1097,6 +1094,8 @@ struct ScannedChild {
     name_end: usize,
     is_dir: bool,
     kind: FileCategory,
+    /// Unix seconds; 0 for a folder, whose date comes from its files.
+    modified: u32,
     bytes: u64,
 }
 
@@ -1138,6 +1137,12 @@ fn read_i64_le(slice: &[u8], offset: usize) -> i64 {
         slice[offset + 6],
         slice[offset + 7],
     ])
+}
+
+/// Unix seconds of a `FILETIME`; 0, unknown, for dates before 1970 or after 2106.
+fn filetime_to_unix(ticks: i64) -> u32 {
+    const SECONDS_1601_TO_1970: i64 = 11_644_473_600;
+    u32::try_from(ticks / 10_000_000 - SECONDS_1601_TO_1970).unwrap_or(0)
 }
 
 #[inline]
@@ -1303,6 +1308,7 @@ impl DirReader {
                     break;
                 }
                 let next_offset = read_u32_le(buf_bytes, offset) as usize;
+                let last_write = read_i64_le(buf_bytes, offset + 0x18);
                 let end_of_file = read_i64_le(buf_bytes, offset + 0x28);
                 let alloc_size = read_i64_le(buf_bytes, offset + 0x30);
                 let attrs = read_u32_le(buf_bytes, offset + 0x38);
@@ -1330,6 +1336,7 @@ impl DirReader {
                             name_end: self.names.len(),
                             is_dir,
                             kind: FileCategory::Other,
+                            modified: if is_dir { 0 } else { filetime_to_unix(last_write) },
                             bytes: 0,
                         };
                         if is_dir {
@@ -1479,6 +1486,8 @@ impl LeafBatch {
 struct ScanArena {
     nodes: Vec<DiskNode>,
     names: String,
+    /// One per node.
+    modified: Vec<u32>,
 }
 
 impl ScanArena {
@@ -1535,6 +1544,7 @@ impl ScanArena {
                 child.is_dir,
                 child.kind,
             ));
+            self.modified.push(child.modified);
             name_start = names_base + (child.name_end - names_offset);
         }
     }
@@ -1718,11 +1728,14 @@ pub fn scan_disk_with_hint(
         nodes.push(DiskNode::new(0, NO_PARENT, 0, true, FileCategory::Other));
         let mut names = String::with_capacity(names_cap.max(root_name.len()));
         names.push_str(&root_name);
-        ScanArena { nodes, names }
+        let mut modified = Vec::with_capacity(nodes_cap.max(1));
+        modified.push(0);
+        ScanArena { nodes, names, modified }
     } else {
         ScanArena {
             nodes: vec![DiskNode::new(0, NO_PARENT, 0, true, FileCategory::Other)],
             names: root_name,
+            modified: vec![0],
         }
     });
 
@@ -1807,10 +1820,12 @@ pub fn scan_disk_with_hint(
     let ScanArena {
         mut nodes,
         mut names,
+        mut modified,
     } = arena.into_inner().unwrap_or_else(|e| e.into_inner());
-    aggregate(&mut nodes);
+    aggregate(&mut nodes, &mut modified);
     nodes.shrink_to_fit();
     names.shrink_to_fit();
+    modified.shrink_to_fit();
     let children: Vec<NodeId> = (1..nodes.len() as u32).collect();
 
     let mut tree = DiskTree {
@@ -1818,6 +1833,7 @@ pub fn scan_disk_with_hint(
         nodes,
         children,
         names,
+        modified,
         volume_used_bytes: vol_space.map(|(_, u)| u),
         allocated_bytes,
         hardlink_saved_bytes,
@@ -1838,7 +1854,7 @@ pub fn scan_disk_with_hint(
 
 /// Adds the numbers of every node to its folder and finds the main file type of each folder.
 /// Children always come after their folder, so one pass from the end is enough.
-fn aggregate(nodes: &mut [DiskNode]) {
+fn aggregate(nodes: &mut [DiskNode], modified: &mut [u32]) {
     const KINDS: usize = FileCategory::ALL.len();
     let mut slots = vec![0u32; nodes.len()];
     let mut dirs = 0usize;
@@ -1872,6 +1888,7 @@ fn aggregate(nodes: &mut [DiskNode]) {
             let sum = &mut by_kind[parent_slot][node.kind() as usize];
             *sum = sum.saturating_add(node.bytes);
         }
+        modified[parent_id as usize] = modified[parent_id as usize].max(modified[id]);
         let parent = &mut nodes[parent_id as usize];
         parent.bytes = parent.bytes.saturating_add(node.bytes);
         parent.files = parent.files.saturating_add(node.files);
@@ -3285,12 +3302,14 @@ pub(crate) fn tree_of(root: &str, files: &[(&str, u64)]) -> DiskTree {
             nodes.push(DiskNode::new(bytes.unwrap_or(0), id, start, bytes.is_none(), kind));
         }
     }
-    aggregate(&mut nodes);
+    let mut modified = vec![0; nodes.len()];
+    aggregate(&mut nodes, &mut modified);
     let mut tree = DiskTree {
         root_path: PathBuf::from(root),
         children: (1..nodes.len() as u32).collect(),
         nodes,
         names,
+        modified,
         volume_used_bytes: None,
         allocated_bytes: 0,
         hardlink_saved_bytes: 0,
@@ -3391,6 +3410,7 @@ pub(crate) mod tests {
         }
         let tree = DiskTree {
             root_path: PathBuf::from(r"C:\"),
+            modified: vec![0; nodes.len()],
             nodes,
             children,
             names,
@@ -3922,7 +3942,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn search_files_filters_by_needle_ext_min_bytes_and_limit() {
+    fn search_files_filters_by_needle_ext_and_min_bytes() {
         let tree = tree_of(
             r"C:\",
             &[
@@ -3944,42 +3964,117 @@ pub(crate) mod tests {
         };
 
         // Extension filter is case-insensitive and ignores dotfiles with empty stem (`.mp4`).
-        let mp4s = tree.search_files(0, "", &["mp4".into()], 0, 0);
+        let mp4s = tree.search_files(0, "", &["mp4".into()], 0, None);
         assert_eq!(
             names_and_sizes(mp4s),
             vec![("filme.mp4".into(), 800), ("clipe.MP4".into(), 300)]
         );
 
         // Combined substring + multi-extension filter.
-        let dados = tree.search_files(0, "DADOS", &["pak".into(), "mp4".into()], 0, 0);
+        let dados = tree.search_files(0, "DADOS", &["pak".into(), "mp4".into()], 0, None);
         assert_eq!(
             names_and_sizes(dados),
             vec![("dados.PAK".into(), 900), ("dados2.pak".into(), 300)]
         );
 
-        // `min_bytes` filters out smaller files; `limit > 0` returns exact deterministic prefix.
-        let all_ge_300 = tree.search_files(0, "", &[], 300, 0);
+        // `min_bytes` filters out smaller files.
+        let all_ge_300 = tree.search_files(0, "", &[], 300, None);
         assert_eq!(all_ge_300.len(), 7);
         assert!(all_ge_300.iter().all(|&(_, b)| b >= 300));
-        let top_5 = tree.search_files(0, "", &[], 300, 5);
-        assert_eq!(top_5, all_ge_300[..5]);
+        assert!(all_ge_300.is_sorted_by(|a, b| a.1 >= b.1));
 
         // Zero-byte files match when `min_bytes == 0`.
-        let empty_txts = tree.search_files(0, "", &["txt".into()], 0, 10);
+        let empty_txts = tree.search_files(0, "", &["txt".into()], 0, None);
         assert_eq!(names_and_sizes(empty_txts), vec![("vazio.txt".into(), 0)]);
 
         // Subfolder scope only visits descendants of that folder.
         let videos = tree.find_path(Path::new(r"C:\videos")).unwrap();
-        assert!(tree.search_files(videos, "", &["pak".into()], 0, 0).is_empty());
+        assert!(tree.search_files(videos, "", &["pak".into()], 0, None).is_empty());
         assert_eq!(
-            names_and_sizes(tree.search_files(videos, "", &["mp4".into()], 0, 0)),
+            names_and_sizes(tree.search_files(videos, "", &["mp4".into()], 0, None)),
             vec![("filme.mp4".into(), 800), ("clipe.MP4".into(), 300)]
         );
 
         // Out-of-bounds or file nodes return empty.
-        assert!(tree.search_files(9999, "", &[], 0, 0).is_empty());
+        assert!(tree.search_files(9999, "", &[], 0, None).is_empty());
         let readme = tree.find_path(Path::new(r"C:\docs\README")).unwrap();
-        assert!(tree.search_files(readme, "", &[], 0, 0).is_empty());
+        assert!(tree.search_files(readme, "", &[], 0, None).is_empty());
+    }
+
+    #[test]
+    fn a_folder_has_the_date_of_its_newest_file() {
+        let base = audit::test_dir().join(format!("rastro-datas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let write = |rel: &str, unix: u64| {
+            let path = base.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"dados").unwrap();
+            let when = std::time::UNIX_EPOCH + Duration::from_secs(unix);
+            fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
+        };
+        write(r"velho\build\a.bin", 1_000_000_000);
+        write(r"novo\build\b.bin", 1_100_000_000);
+        write(r"novo\build\sub\c.bin", 1_700_000_000);
+        fs::create_dir_all(base.join(r"vazio\build")).unwrap();
+        let idle = AtomicBool::new(false);
+        let mut tree = scan_disk(&base, &idle, &idle, |_| {}).unwrap();
+        let _ = fs::remove_dir_all(&base);
+
+        let id = |tree: &DiskTree, rel: &str| tree.find_path(&base.join(rel)).unwrap();
+        assert_eq!(tree.modified(id(&tree, r"velho\build\a.bin")), Some(1_000_000_000));
+        assert_eq!(tree.modified(id(&tree, "velho")), Some(1_000_000_000));
+        assert_eq!(tree.modified(id(&tree, r"novo\build")), Some(1_700_000_000));
+        assert_eq!(tree.modified(id(&tree, "vazio")), None);
+        assert_eq!(tree.modified(0), Some(1_700_000_000));
+
+        // An empty folder has no date, so it is not said to be old.
+        let build = ["build".to_owned()];
+        let old = tree.search_folders(0, &build, 0, Some(1_500_000_000));
+        assert_eq!(old, [(id(&tree, r"velho\build"), 5)]);
+        assert_eq!(tree.search_files(0, "", &[], 0, Some(1_500_000_000)).len(), 2);
+        assert_eq!(tree.search_files(0, "", &[], 0, Some(1_000_000_000)).len(), 0);
+        let build_id = id(&tree, r"velho\build");
+        tree.nodes[build_id as usize].set_partial(true);
+        assert!(tree.search_folders(0, &build, 0, Some(1_500_000_000)).is_empty());
+
+        // Without its newest file, a folder is as old as the next one.
+        let newest = id(&tree, r"novo\build\sub");
+        assert!(tree.detach_node(newest, false));
+        assert_eq!(tree.modified(id(&tree, "novo")), Some(1_100_000_000));
+        assert_eq!(tree.modified(0), Some(1_100_000_000));
+    }
+
+    #[test]
+    fn search_folders_counts_only_the_outermost_match() {
+        let tree = tree_of(
+            r"C:\",
+            &[
+                (r"app\build\saida.bin", 500),
+                (r"app\build\sub\Build\x.bin", 200),
+                (r"lib\BUILD\y.bin", 300),
+                (r"lib\rebuild-cache\z.bin", 900),
+                (r"lib\target\w.bin", 50),
+                (r"docs\build", 800),
+            ],
+        );
+        let paths = |folder, names: &[&str], min_bytes| -> Vec<(PathBuf, u64)> {
+            let names: Vec<String> = names.iter().map(|&n| n.to_owned()).collect();
+            tree.search_folders(folder, &names, min_bytes, None)
+                .into_iter()
+                .map(|(id, bytes)| (tree.full_path(id), bytes))
+                .collect()
+        };
+        let expect = |list: &[(&str, u64)]| -> Vec<(PathBuf, u64)> {
+            list.iter().map(|&(path, bytes)| (PathBuf::from(path), bytes)).collect()
+        };
+        assert_eq!(
+            paths(0, &["build", "target"], 0),
+            expect(&[(r"C:\app\build", 700), (r"C:\lib\BUILD", 300), (r"C:\lib\target", 50)])
+        );
+        assert_eq!(paths(0, &["build", "target"], 400), expect(&[(r"C:\app\build", 700)]));
+        // The folder asked about is not a result, but what is inside it is.
+        let build = tree.find_path(Path::new(r"C:\app\build")).unwrap();
+        assert_eq!(paths(build, &["build"], 0), expect(&[(r"C:\app\build\sub\Build", 200)]));
     }
 
     #[test]

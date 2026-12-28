@@ -312,6 +312,16 @@ fn reject_if_installed(program: &Program, apps: &[Program]) -> Result<(), String
     Ok(())
 }
 
+/// Steam says what it has installed even without an entry in the list of programs.
+fn reject_steam_game(path: &str) -> Result<(), String> {
+    match audit::steam_game_at(path) {
+        Some(game) => Err(format!(
+            "A Steam ainda tem {game} nesta pasta. Desinstale pela Steam. Operação bloqueada."
+        )),
+        None => Ok(()),
+    }
+}
+
 pub fn prepare(path: &Path, s: &Snapshot, apps: &[Program]) -> Result<Plan, String> {
     if s.phase != "Depois" {
         return Err("A limpeza só está disponível depois da desinstalação.".into());
@@ -322,6 +332,7 @@ pub fn prepare(path: &Path, s: &Snapshot, apps: &[Program]) -> Result<Plan, Stri
     if let Some(reason) = protected_reason(&path.to_string_lossy(), true) {
         return Err(reason.into());
     }
+    reject_steam_game(&path.to_string_lossy())?;
     reject_if_installed(&s.program, apps)?;
     let named = path
         .file_name()
@@ -348,7 +359,7 @@ pub fn prepare(path: &Path, s: &Snapshot, apps: &[Program]) -> Result<Plan, Stri
     }
     for other in apps
         .iter()
-        .filter(|a| !a.stale && a.key != s.program.key && !a.location.trim().is_empty())
+        .filter(|a| !a.stale && a.key != s.program.key)
     {
         if s.internal_names
             .iter()
@@ -359,8 +370,10 @@ pub fn prepare(path: &Path, s: &Snapshot, apps: &[Program]) -> Result<Plan, Stri
                 other.name
             ));
         }
-        if audit::inside(&other.location, &path.to_string_lossy())
-            || audit::inside(&path.to_string_lossy(), &other.location)
+        let path = path.to_string_lossy();
+        if other
+            .folders()
+            .any(|folder| audit::inside(folder, &path) || audit::inside(&path, folder))
         {
             return Err(format!(
                 "A pasta pode ser usada por {}. Revise pelo Explorador.",
@@ -1030,9 +1043,7 @@ fn installed_folders(app: &Program) -> Vec<String> {
     let mut folders = audit::msix_package_family(&app.key)
         .map(audit::msix_app_data_dirs)
         .unwrap_or_default();
-    if !app.location.trim().is_empty() {
-        folders.push(app.location.clone());
-    }
+    folders.extend(app.folders().map(str::to_owned));
     folders
 }
 
@@ -1090,6 +1101,7 @@ pub fn prepare_orphan(path: &Path, apps: &[Program]) -> Result<Plan, String> {
     if let Some(reason) = protected_reason(&path_str, true) {
         return Err(reason.into());
     }
+    reject_steam_game(&path_str)?;
     for app in apps.iter().filter(|a| !a.stale) {
         if conflicts_with_installed_app(&path_str, true, app) {
             return Err(format!(
@@ -1128,6 +1140,7 @@ pub fn prepare_file(
     if let Some(reason) = protected_reason(&path_str, false) {
         return Err(reason.into());
     }
+    reject_steam_game(&path_str)?;
     if let Some(program) = owner {
         reject_if_installed(program, apps)?;
     }

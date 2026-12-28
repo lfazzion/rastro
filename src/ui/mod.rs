@@ -633,17 +633,18 @@ impl AppData {
         self.apps
             .iter()
             .enumerate()
-            .filter(|(_, a)| !a.stale && !a.location.is_empty())
-            .filter(|(_, a)| audit::inside(path, &a.location))
-            .max_by_key(|(_, a)| (a.location.len(), !a.system_component))
-            .map(|(idx, _)| idx)
+            .filter(|(_, a)| !a.stale)
+            .flat_map(|(idx, a)| a.folders().map(move |folder| (idx, a, folder)))
+            .filter(|(_, _, folder)| audit::inside(path, folder))
+            .max_by_key(|(_, a, folder)| (folder.len(), !a.system_component))
+            .map(|(idx, ..)| idx)
     }
 
     /// Number of installed programs inside `path`.
     pub fn programs_inside(&self, path: &str) -> usize {
         self.apps
             .iter()
-            .filter(|a| !a.stale && !a.location.is_empty() && audit::inside(&a.location, path))
+            .filter(|a| !a.stale && a.folders().any(|folder| audit::inside(folder, path)))
             .count()
     }
 }
@@ -2178,8 +2179,8 @@ impl Rastro {
             .data
             .apps
             .iter()
-            .filter(|a| !a.stale && !a.location.trim().is_empty())
-            .map(|a| a.location.clone())
+            .filter(|a| !a.stale)
+            .flat_map(|a| a.folders().map(str::to_owned))
             .collect();
         let refresh = ctx.clone();
 

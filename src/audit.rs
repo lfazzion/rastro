@@ -40,6 +40,20 @@ pub struct Program {
     /// (for example a single `.sdb` file or a Steam client root whose `steamapps` holds games).
     #[serde(skip)]
     pub size_target: String,
+    /// Other folders that may be in use by the program, such as a Steam game left in two
+    /// libraries: never removed while it is installed.
+    #[serde(skip)]
+    pub other_locations: Vec<String>,
+}
+
+impl Program {
+    /// Every folder of the program: `location` and `other_locations`.
+    pub fn folders(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(&self.location)
+            .chain(&self.other_locations)
+            .map(String::as_str)
+            .filter(|folder| !folder.trim().is_empty())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -342,9 +356,88 @@ fn drive_root_exists(path: &Path) -> bool {
     path.ancestors().last().is_some_and(Path::is_dir)
 }
 
-pub fn installed_steam_app_ids() -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for lib in steam_library_roots() {
+/// Extracts a top-level quoted `"key" "value"` field from a Valve ACF/VDF manifest.
+pub(crate) fn extract_acf_field(text: &str, key: &str) -> Option<String> {
+    let mut depth = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "{" {
+            depth += 1;
+            continue;
+        }
+        if trimmed == "}" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth > 1 {
+            continue;
+        }
+        let Some(after_open) = trimmed.strip_prefix('"') else {
+            continue;
+        };
+        let Some((field, rest)) = after_open.split_once('"') else {
+            continue;
+        };
+        if !field.eq_ignore_ascii_case(key) {
+            continue;
+        }
+        if let Some(value) = rest.trim_start().strip_prefix('"').and_then(acf_value)
+            && !value.trim().is_empty()
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The text up to the closing quote, without the escapes; `None` when the quote is missing.
+fn acf_value(text: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut chars = text.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => match chars.next()? {
+                c @ ('\\' | '"') => value.push(c),
+                c => value.extend(['\\', c]),
+            },
+            c => value.push(c),
+        }
+    }
+}
+
+fn steam_manifest_install_dir(steamapps: &Path, acf_text: &str) -> Option<String> {
+    let installdir = extract_acf_field(acf_text, "installdir")?;
+    let rel = Path::new(installdir.trim());
+    let mut has_component = false;
+    for comp in rel.components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return None;
+        }
+        has_component = true;
+    }
+    if !has_component {
+        return None;
+    }
+    let dir = steamapps.join("common").join(rel);
+    let cleaned = clean_path_str(&dir.to_string_lossy());
+    (useful_direct(&cleaned) && dir.is_dir()).then_some(cleaned)
+}
+
+/// An `appmanifest_<id>.acf`: a game Steam has in one of its libraries.
+struct SteamManifest {
+    id: String,
+    name: String,
+    /// Existing `steamapps\common\<installdir>` folder; `None` when it is gone or cannot be read.
+    folder: Option<String>,
+    fully_installed: bool,
+    updated: u64,
+}
+
+fn steam_manifests_in(libs: &[PathBuf]) -> Vec<SteamManifest> {
+    const FULLY_INSTALLED: u64 = 4;
+    let mut manifests = Vec::new();
+    for lib in libs {
         let steamapps = lib.join("steamapps");
         let Ok(entries) = fs::read_dir(&steamapps) else {
             continue;
@@ -356,11 +449,110 @@ pub fn installed_steam_app_ids() -> HashSet<String> {
                 && !id.is_empty()
                 && id.chars().all(|c| c.is_ascii_digit())
             {
-                ids.insert(id.to_owned());
+                let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                let number = |key| extract_acf_field(&text, key).and_then(|v| v.trim().parse::<u64>().ok());
+                manifests.push(SteamManifest {
+                    id: id.to_owned(),
+                    name: extract_acf_field(&text, "name").unwrap_or_else(|| format!("o jogo {id}")),
+                    folder: steam_manifest_install_dir(&steamapps, &text),
+                    fully_installed: number("StateFlags").is_some_and(|flags| flags & FULLY_INSTALLED != 0),
+                    updated: number("LastUpdated").unwrap_or(0),
+                });
             }
         }
     }
-    ids
+    manifests
+}
+
+/// The game Steam still has in the folder `path`, inside it or around it, read now: some, such as
+/// `Steamworks Shared`, have no uninstall entry, so no `Program` protects them.
+pub fn steam_game_at(path: &str) -> Option<String> {
+    // The folders above `common` are protected by themselves.
+    if !lower_path(path).contains(r"\steamapps\common\") {
+        return None;
+    }
+    steam_game_in(path, &steam_library_roots())
+}
+
+fn steam_game_in(path: &str, libs: &[PathBuf]) -> Option<String> {
+    steam_manifests_in(libs)
+        .into_iter()
+        .find(|m| m.folder.as_ref().is_some_and(|f| inside(f, path) || inside(path, f)))
+        .map(|m| m.name)
+}
+
+/// Existing folders of each Steam app ID, and whether the game is fully installed there. A game can
+/// have a manifest in more than one library, one of them left behind: the fully installed and most
+/// recently updated comes first.
+fn steam_folders_by_id(manifests: Vec<SteamManifest>) -> HashMap<String, Vec<(String, bool)>> {
+    let mut manifests = manifests;
+    manifests.sort_by_key(|m| std::cmp::Reverse((m.fully_installed, m.updated)));
+    let mut folders: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    for manifest in manifests {
+        let known = folders.entry(manifest.id).or_default();
+        known.extend(manifest.folder.map(|folder| (folder, manifest.fully_installed)));
+    }
+    folders
+}
+
+/// Where a Steam game is, by its manifests: the folder to use instead of `InstallLocation`, if any,
+/// and the others that may be in use. `InstallLocation` stays when a manifest confirms it, or when
+/// it exists and no other place has the game complete. It is empty before the first launch and
+/// outdated after the game moves to another library, where the old folder may still exist with mods
+/// or saves.
+fn steam_manifest_folders(
+    key: &str,
+    raw_location: &str,
+    folders_by_id: &HashMap<String, Vec<(String, bool)>>,
+) -> (Option<String>, Vec<String>) {
+    let folders = steam_app_id(key).and_then(|id| folders_by_id.get(id));
+    let Some((best, complete)) = folders.and_then(|f| f.first()) else {
+        return (None, Vec::new());
+    };
+    let raw = clean_path_str(raw_location);
+    let raw_exists = useful_direct(&raw) && !confirmed_missing(Path::new(&raw));
+    let is_raw = |folder: &str| lower_path(folder) == lower_path(&raw);
+    let confirmed = folders.into_iter().flatten().any(|(folder, _)| is_raw(folder));
+    let keep_raw = confirmed || (raw_exists && !complete);
+    let mut others: Vec<String> = folders
+        .into_iter()
+        .flatten()
+        .map(|(folder, _)| folder)
+        .filter(|folder| if keep_raw { !is_raw(folder) } else { *folder != best })
+        .cloned()
+        .collect();
+    if keep_raw {
+        return (None, others);
+    }
+    if raw_exists {
+        others.push(raw);
+    }
+    (Some(best.clone()), others)
+}
+
+/// Joins the entries of one program found in more than one place of the Registry, keeping every
+/// folder any of them had.
+fn merge_repeated(apps: &mut Vec<Program>) {
+    // HKCU shows up in both registry views: identical entries must be adjacent for `dedup_by`.
+    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.key.clone(), a.location.clone()));
+    apps.dedup_by(|extra, kept| {
+        let same = extra.name == kept.name && extra.key == kept.key && extra.location == kept.location;
+        if same {
+            for folder in std::mem::take(&mut extra.other_locations) {
+                if !kept.other_locations.contains(&folder) {
+                    kept.other_locations.push(folder);
+                }
+            }
+        }
+        same
+    });
+}
+
+pub fn installed_steam_app_ids() -> HashSet<String> {
+    steam_manifests_in(&steam_library_roots())
+        .into_iter()
+        .map(|manifest| manifest.id)
+        .collect()
 }
 
 /// Returns true if a packed 32-char MSI product GUID is currently registered in Windows Installer
@@ -1600,7 +1792,8 @@ pub fn installed() -> Vec<Program> {
     let steam_installs = steam_install_roots();
     let steam_libs = steam_library_roots();
     let has_steam_libs = !steam_libs.is_empty();
-    let steam_manifests = installed_steam_app_ids();
+    let steam_manifest_dirs = steam_folders_by_id(steam_manifests_in(&steam_libs));
+    let steam_manifests: HashSet<String> = steam_manifest_dirs.keys().cloned().collect();
     let mut apps = Vec::new();
     for (hive, hive_name, flags) in [
         (HKEY_LOCAL_MACHINE, "HKLM", KEY_WOW64_64KEY),
@@ -1673,8 +1866,16 @@ pub fn installed() -> Vec<Program> {
                     has_steam_libs,
                 );
             let raw_location_empty = clean_path_str(&raw_location).is_empty();
+            let (manifest_location, other_locations) = if stale {
+                (None, Vec::new())
+            } else {
+                steam_manifest_folders(&name, &raw_location, &steam_manifest_dirs)
+            };
+            let from_manifest = manifest_location.is_some();
             let location = if stale {
                 raw_location
+            } else if let Some(dir) = manifest_location {
+                dir
             } else {
                 resolve_program_location(&raw_location, &display_icon, effective_uninstall)
             };
@@ -1683,7 +1884,7 @@ pub fn installed() -> Vec<Program> {
             } else {
                 resolve_size_target(&location, &display_icon, effective_uninstall, &steam_installs)
             };
-            if !stale && raw_location_empty && !location.is_empty() {
+            if !stale && raw_location_empty && !from_manifest && !location.is_empty() {
                 inferred.push(apps.len());
             }
             let drive = resolve_program_drive(&location, &display_icon, effective_uninstall);
@@ -1718,6 +1919,7 @@ pub fn installed() -> Vec<Program> {
                     .get_value::<u32, _>("EstimatedSize")
                     .map_or(0, |kib| u64::from(kib) * 1024),
                 size_target,
+                other_locations,
             });
         }
     }
@@ -1726,9 +1928,7 @@ pub fn installed() -> Vec<Program> {
     apps.extend(collect_msix_programs(&apps));
     apps.extend(collect_local_programs(&apps));
     promote_named_parent_locations(&mut apps);
-    // HKCU shows up in both registry views: identical entries must be adjacent for `dedup_by`.
-    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.key.clone(), a.location.clone()));
-    apps.dedup_by(|a, b| a.name == b.name && a.key == b.key && a.location == b.location);
+    merge_repeated(&mut apps);
     apps
 }
 
@@ -1960,6 +2160,7 @@ fn collect_epic_programs(existing: &[Program]) -> Vec<Program> {
             stale: false,
             estimated_bytes: 0,
             size_target: String::new(),
+            other_locations: Vec::new(),
         });
     };
 
@@ -2368,6 +2569,7 @@ fn collect_msix_programs(existing: &[Program]) -> Vec<Program> {
             stale: false,
             estimated_bytes: 0,
             size_target,
+            other_locations: Vec::new(),
         };
 
         let fam_key = family_name.to_ascii_lowercase();
@@ -2542,6 +2744,7 @@ fn collect_local_programs_in(programs_root: &Path, existing: &[Program]) -> Vec<
             stale: false,
             estimated_bytes: 0,
             size_target: String::new(),
+            other_locations: Vec::new(),
         });
         true
     };
@@ -3686,9 +3889,7 @@ fn scan_at_roots(
         terms.push(program.key.clone());
     }
     let mut direct = extra;
-    if !program.location.is_empty() {
-        direct.push(program.location.clone());
-    }
+    direct.extend(program.folders().map(str::to_owned));
     if let Some(app_id) = steam_app_id(&program.key) {
         direct.extend(steam_app_extra_dirs(app_id));
     }
@@ -3704,7 +3905,7 @@ fn scan_at_roots(
     } else if baseline.is_some() && split_version(&program.name, &program.version).is_some() {
         // Another program took over the name since the first analysis, for example a new version.
         let base = base_name(&program);
-        direct.retain(|d| *d == program.location || !is_named(Path::new(d), &base));
+        direct.retain(|d| program.folders().any(|own| own == d) || !is_named(Path::new(d), &base));
     }
     terms.retain(|s| normalized(s).len() >= 5);
     terms.sort();
@@ -7080,6 +7281,149 @@ mod tests {
             &manifests,
             true
         ));
+    }
+
+    #[test]
+    fn steam_manifest_resolves_missing_install_location() {
+        let root = env::temp_dir().join(format!(
+            "rastro-steam-manifest-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let steamapps = root.join("steamapps");
+        let game_dir = steamapps
+            .join("common")
+            .join("Counter-Strike Global Offensive");
+        fs::create_dir_all(&game_dir).unwrap();
+        let acf = r#""AppState"
+{
+	"appid"		"730"
+	"name"		"Counter-Strike 2"
+	"installdir"		"Counter-Strike Global Offensive"
+	"LastPlayed"		"0"
+	"InstalledDepots"
+	{
+		"732"
+		{
+			"installdir"		"NestedShouldBeIgnored"
+		}
+	}
+}"#;
+        fs::write(steamapps.join("appmanifest_730.acf"), acf).unwrap();
+        fs::write(
+            steamapps.join("appmanifest_999.acf"),
+            "\"AppState\"\n{\n\t\"installdir\"\t\"..\\..\\escape\"\n}\n",
+        )
+        .unwrap();
+
+        let manifests = steam_folders_by_id(steam_manifests_in(std::slice::from_ref(&root)));
+        let expected = clean_path_str(&game_dir.to_string_lossy());
+        assert_eq!(manifests.get("730"), Some(&vec![(expected.clone(), false)]));
+        assert_eq!(manifests.get("999"), Some(&Vec::new()));
+
+        // Empty InstallLocation (game downloaded and never launched) resolves from manifest.
+        let resolve = |key: &str, raw: &str| steam_manifest_folders(key, raw, &manifests);
+        assert_eq!(resolve("Steam App 730", ""), (Some(expected.clone()), Vec::new()));
+        // Missing/stale InstallLocation (e.g. moved across libraries) also falls back to manifest.
+        let missing = root.join("OldLocation");
+        assert_eq!(
+            resolve("Steam App 730", &missing.to_string_lossy()),
+            (Some(expected.clone()), Vec::new())
+        );
+        // Confirmed InstallLocation is kept as-is, whatever its case.
+        assert_eq!(resolve("Steam App 730", &expected.to_uppercase()), (None, Vec::new()));
+        // Non-Steam keys never use Steam manifests.
+        assert_eq!(resolve("OtherApp", ""), (None, Vec::new()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_steam_game_in_two_places_uses_the_installed_one_and_keeps_both() {
+        let root = test_dir().join(format!("rastro-steam-two-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let library = |name: &str, manifest: Option<(u32, u64)>| -> (PathBuf, String) {
+            let lib = root.join(name);
+            let game = lib.join("steamapps").join("common").join("Jogo");
+            fs::create_dir_all(&game).unwrap();
+            if let Some((flags, updated)) = manifest {
+                fs::write(
+                    lib.join("steamapps").join("appmanifest_10.acf"),
+                    format!(
+                        "\"AppState\"\n{{\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"installdir\"\t\t\"Jogo\"\n\t\"LastUpdated\"\t\t\"{updated}\"\n}}\n"
+                    ),
+                )
+                .unwrap();
+            }
+            (lib, clean_path_str(&game.to_string_lossy()))
+        };
+        // Moved from `antiga`, where mods stayed; `parcial` has a manifest left behind.
+        let (old_lib, old) = library("antiga", None);
+        let (partial_lib, partial) = library("parcial", Some((2, 900)));
+        let (older_lib, older) = library("anterior", Some((4, 100)));
+        let (new_lib, new) = library("nova", Some((4, 500)));
+        let manifests = steam_folders_by_id(steam_manifests_in(&[old_lib, partial_lib.clone(), older_lib, new_lib]));
+        assert_eq!(
+            manifests["10"],
+            [(new.clone(), true), (older.clone(), true), (partial.clone(), false)]
+        );
+        // An incomplete copy does not take the place of a folder that exists, but is kept too.
+        let only_partial = steam_folders_by_id(steam_manifests_in(std::slice::from_ref(&partial_lib)));
+        assert_eq!(
+            steam_manifest_folders("Steam App 10", &old, &only_partial),
+            (None, vec![partial.clone()])
+        );
+        // With no program in the Registry, the manifest alone says the folder is in use.
+        let libs = [partial_lib];
+        assert!(steam_game_in(&partial, &libs).is_some());
+        assert!(steam_game_in(&format!(r"{partial}\dados\a.pak"), &libs).is_some());
+        assert!(steam_game_in(&old, &libs).is_none());
+        assert!(steam_game_in(&format!("{partial} 2"), &libs).is_none());
+
+        let (location, others) = steam_manifest_folders("Steam App 10", &old, &manifests);
+        assert_eq!(location.as_ref(), Some(&new));
+        assert_eq!(others, [older.clone(), partial.clone(), old.clone()]);
+        let (location, others) = steam_manifest_folders("Steam App 10", &older, &manifests);
+        assert_eq!((location, others), (None, vec![new.clone(), partial.clone()]));
+
+        // A second entry of the same game, in another part of the Registry, keeps its folders.
+        let entry = |others: &[&String]| Program {
+            name: "Jogo".into(),
+            key: "Steam App 10".into(),
+            location: new.clone(),
+            other_locations: others.iter().map(|&o| o.clone()).collect(),
+            ..Program::default()
+        };
+        let mut twice = vec![entry(&[&older]), entry(&[&older, &old])];
+        merge_repeated(&mut twice);
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].other_locations, [older.clone(), old.clone()]);
+
+        // None of them can be removed while the game is installed.
+        let app = Program {
+            name: "Jogo".into(),
+            key: "Steam App 10".into(),
+            location: new.clone(),
+            other_locations: vec![older.clone(), partial.clone(), old.clone()],
+            ..Program::default()
+        };
+        for folder in [&new, &older, &partial, &old] {
+            let path = Path::new(folder);
+            let refused = crate::cleanup::prepare_orphan(path, std::slice::from_ref(&app)).err().unwrap();
+            assert!(refused.contains("programa instalado Jogo"), "{folder}: {refused}");
+            assert!(crate::cleanup::prepare_orphan(path, &[]).is_ok(), "{folder}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn acf_values_end_at_their_closing_quote() {
+        let field = |line: &str| extract_acf_field(&format!("\"AppState\"\n{{\n{line}\n}}"), "installdir");
+        assert_eq!(field(r#""installdir""Jogo""#).as_deref(), Some("Jogo"));
+        assert_eq!(field(r#"	"installdir"		"Jogo"  // nota"#).as_deref(), Some("Jogo"));
+        assert_eq!(field(r#""installdir" "A \"B\" C\\D""#).as_deref(), Some(r#"A "B" C\D"#));
+        assert_eq!(field(r#""installdir" "Jogo"#), None);
+        assert_eq!(field(r#""installdir" """#), None);
     }
 
     #[test]

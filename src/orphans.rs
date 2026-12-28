@@ -756,7 +756,9 @@ impl InstalledFootprint {
             fp.add_name(&app.name);
             fp.add_publisher(&app.publisher);
             fp.add_token(&app.key);
-            fp.add_installed_path(&app.location);
+            for folder in app.folders() {
+                fp.add_installed_path(folder);
+            }
         }
         fp.collect_uninstall_extra_fields(&stale_keys);
         fp.collect_appx_packages();
@@ -787,7 +789,9 @@ impl InstalledFootprint {
             fp.add_name(&app.name);
             fp.add_publisher(&app.publisher);
             fp.add_token(&app.key);
-            fp.add_installed_path(&app.location);
+            for folder in app.folders() {
+                fp.add_installed_path(folder);
+            }
         }
         fp
     }
@@ -1309,10 +1313,10 @@ impl InstalledFootprint {
                 let Ok(text) = fs::read_to_string(&path) else {
                     continue;
                 };
-                if let Some(name) = extract_acf_field(&text, "name") {
+                if let Some(name) = audit::extract_acf_field(&text, "name") {
                     self.add_name(&name);
                 }
-                if let Some(installdir) = extract_acf_field(&text, "installdir") {
+                if let Some(installdir) = audit::extract_acf_field(&text, "installdir") {
                     self.add_name(&installdir);
                     let game_dir = common.join(&installdir);
                     self.add_game_dir_tokens(&game_dir);
@@ -2113,20 +2117,6 @@ pub fn orphan_scan_roots() -> Vec<(String, PathBuf)> {
         p.is_dir() && seen.insert(audit::clean_path_str(&p.to_string_lossy()).to_lowercase())
     });
     roots
-}
-
-fn extract_acf_field(text: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(&needle) {
-            let value = rest.trim().trim_matches('"').replace("\\\\", "\\");
-            if !value.is_empty() {
-                return Some(value);
-            }
-        }
-    }
-    None
 }
 
 fn child_paths(dir: &Path) -> Vec<PathBuf> {

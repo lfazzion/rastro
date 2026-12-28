@@ -3,6 +3,7 @@
 //! then the largest items, because every line costs an agent tokens.
 
 mod caches;
+mod command_path;
 mod commands;
 mod duplicates;
 mod history;
@@ -39,8 +40,8 @@ pub enum Command {
     Leftovers,
     /// Safe caches, Windows Recycle Bin, and Downloads diagnostic.
     Caches,
-    /// Without a folder, lists the drives.
-    Disk(Option<PathBuf>),
+    /// Without folders, lists the drives.
+    Disk(Vec<PathBuf>),
     /// First step of a removal: checks the paths and saves a plan.
     Remove(Vec<PathBuf>),
     /// Second step: sends the plan with this id to the Recycle Bin.
@@ -61,6 +62,10 @@ pub enum Command {
     History,
     /// Fast one-call overview of drives, top programs, and recent activity.
     Summary,
+    /// Puts a copy of the program in the user's `PATH`.
+    AddToPath,
+    /// Takes back what `AddToPath` did.
+    RemoveFromPath,
     /// The command line is wrong; the text says why.
     Usage(String),
 }
@@ -81,12 +86,17 @@ pub struct Options {
     pub origin: Option<String>,
     /// File extensions for `disco --ext` (lowercase, without leading dot).
     pub exts: Vec<String>,
+    /// `disco --mais-antigo-que`: only what no one changed in this many days.
+    pub older_than_days: Option<u64>,
+    /// Exact folder names for `disco --pastas`.
+    pub folder_names: Vec<String>,
     /// Exact uninstall key for `analisar --chave` / `desinstalar --chave`.
     pub key: Option<String>,
     pub order: Order,
     pub system: bool,
     pub fast: bool,
-    pub depth: usize,
+    /// Levels of folders in `disco --profundidade`; asked for, they show even next to other lists.
+    pub depth: Option<usize>,
     pub files: bool,
     pub kinds: bool,
     /// Explicit seconds a saved disk map stays good; commands choose their own default when `None`.
@@ -122,6 +132,10 @@ impl Options {
     pub fn limit_or(&self, default: usize) -> usize {
         self.limit.unwrap_or(default)
     }
+
+    pub fn levels(&self) -> usize {
+        self.depth.unwrap_or(1)
+    }
 }
 
 impl Default for Options {
@@ -132,11 +146,13 @@ impl Default for Options {
             search: None,
             origin: None,
             exts: Vec::new(),
+            older_than_days: None,
+            folder_names: Vec::new(),
             key: None,
             order: Order::Size,
             system: false,
             fast: false,
-            depth: 1,
+            depth: None,
             files: false,
             kinds: false,
             max_age: None,
@@ -157,7 +173,7 @@ impl Default for Options {
 }
 
 const COMMANDS: &str =
-    "resumo, programas, sobras, caches, disco, duplicados, registro, analisar, desinstalar, remover, historico, ajuda";
+    "resumo, programas, sobras, caches, disco, duplicados, registro, analisar, desinstalar, remover, historico, instalar-comando, ajuda";
 
 pub fn parse(args: &[OsString]) -> Launch {
     parse_with(args, crate::console::someone_waits())
@@ -253,7 +269,7 @@ fn parse_with(args: &[OsString], someone_waits: bool) -> Launch {
         Some("programas") => Command::Programs,
         Some("sobras") => Command::Leftovers,
         Some("caches") => Command::Caches,
-        Some("disco") => Command::Disk(None),
+        Some("disco") => Command::Disk(Vec::new()),
         Some("remover") => Command::Remove(Vec::new()),
         Some("registro") => Command::Registry,
         Some("duplicados") => Command::Duplicates(Vec::new()),
@@ -261,6 +277,7 @@ fn parse_with(args: &[OsString], someone_waits: bool) -> Launch {
         Some("desinstalar") => Command::Uninstall(String::new()),
         Some("historico" | "histórico") => Command::History,
         Some("resumo") => Command::Summary,
+        Some("instalar-comando") => Command::AddToPath,
         // A file or folder dropped on the executable from Explorer opens the window; when a
         // terminal or agent is waiting on output, treat unknown words as a usage error.
         _ if !leading_json && !someone_waits && !starts_like_option(first) && Path::new(first).exists() => {
@@ -299,6 +316,7 @@ fn parse_options(
         Command::Uninstall(_) => "desinstalar",
         Command::History => "historico",
         Command::Summary => "resumo",
+        Command::AddToPath | Command::RemoveFromPath => "instalar-comando",
         _ => "disco",
     };
     let mut after_sep = false;
@@ -345,14 +363,13 @@ fn parse_options(
 
         if after_sep {
             match &mut command {
-                Command::Duplicates(folders) => folders.push(path_arg(arg)),
+                Command::Duplicates(folders) | Command::Disk(folders) => folders.push(path_arg(arg)),
                 Command::Analyze(program) | Command::Uninstall(program) => {
                     if !program.is_empty() {
                         program.push(' ');
                     }
                     program.push_str(arg);
                 }
-                Command::Disk(folder) if folder.is_none() => *folder = Some(path_arg(arg)),
                 Command::Remove(paths) => paths.push(path_arg(arg)),
                 _ => return Err(format!("Argumento inesperado para {name}: {arg}.")),
             }
@@ -388,6 +405,7 @@ fn parse_options(
 
         match flag {
             "--json" => options.json = true,
+            "--desfazer" if command == Command::AddToPath => command = Command::RemoveFromPath,
             "--limite" if has_limit => options.limit = Some(number(value()?)?),
             "--busca" if programs || registry || disk => {
                 options.search = Some(value()?);
@@ -405,17 +423,13 @@ fn parse_options(
             }
             "--ext" if disk => {
                 let raw = value()?;
-                let mut added = 0usize;
-                for part in raw.split([',', ';']) {
-                    let ext = part.trim().trim_start_matches('.').to_ascii_lowercase();
-                    if !ext.is_empty() {
-                        if !options.exts.contains(&ext) {
-                            options.exts.push(ext);
-                        }
-                        added += 1;
+                for part in name_list(flag, &raw, rest.as_slice().first())? {
+                    let ext = part.trim_start_matches('.').to_ascii_lowercase();
+                    if !ext.is_empty() && !options.exts.contains(&ext) {
+                        options.exts.push(ext);
                     }
                 }
-                if added == 0 {
+                if options.exts.is_empty() {
                     return Err("--ext precisa de ao menos uma extensão, como --ext log,tmp.".into());
                 }
             }
@@ -440,9 +454,26 @@ fn parse_options(
                 if !(1..=10).contains(&d) {
                     return Err("--profundidade deve ser entre 1 e 10.".into());
                 }
-                options.depth = d;
+                options.depth = Some(d);
             }
             "--arquivos" if disk => options.files = true,
+            "--mais-antigo-que" if disk => {
+                options.older_than_days = Some(number(value()?)?.max(1) as u64);
+            }
+            "--pastas" if disk => {
+                let raw = value()?;
+                for name in name_list(flag, &raw, rest.as_slice().first())? {
+                    if name.contains(['\\', '/', ':']) {
+                        return Err(format!(
+                            "--pastas espera nomes de pastas, como --pastas build,target, não o caminho \"{name}\"."
+                        ));
+                    }
+                    options.folder_names.push(name.to_owned());
+                }
+                if options.folder_names.is_empty() {
+                    return Err("--pastas precisa de ao menos um nome, como --pastas build,target.".into());
+                }
+            }
             "--tipos" if disk => options.kinds = true,
             "--max-idade" if uses_max_age => {
                 options.max_age = Some((number(value()?)? as u64).saturating_mul(60));
@@ -466,8 +497,8 @@ fn parse_options(
                 }
                 options.timeout_secs = Some(secs);
             }
-            _ if duplicates && !arg.starts_with("--") => {
-                if let Command::Duplicates(folders) = &mut command {
+            _ if (duplicates || disk) && !arg.starts_with("--") => {
+                if let Command::Duplicates(folders) | Command::Disk(folders) = &mut command {
                     folders.push(path_arg(arg));
                 }
             }
@@ -479,9 +510,6 @@ fn parse_options(
                     }
                     program.push_str(arg);
                 }
-            }
-            _ if disk && !arg.starts_with("--") && command == Command::Disk(None) => {
-                command = Command::Disk(Some(path_arg(arg)));
             }
             "--incluir-saves" if remove || duplicates => options.include_saves = true,
             "--so-verificar" | "--só-verificar" if remove || duplicates || registry => {
@@ -542,6 +570,9 @@ fn parse_options(
             }
         }
     }
+    if !options.folder_names.is_empty() && (options.search.is_some() || !options.exts.is_empty()) {
+        return Err("--pastas não pode ser combinado com --busca ou --ext, que procuram arquivos.".into());
+    }
     if matches!(command, Command::Duplicates(_))
         && !options.prepare_remove
         && (options.dry_run || options.include_saves)
@@ -578,6 +609,24 @@ fn path_arg(arg: &str) -> PathBuf {
     PathBuf::from(arg.replace('"', "").trim())
 }
 
+/// The names in `raw`, separated by commas. PowerShell turns `build, target` into two arguments,
+/// without the comma, and the second would be measured as a folder in silence: a bare name right
+/// after the list is refused, and a folder there goes as `.\nome`.
+fn name_list<'a>(flag: &str, raw: &'a str, next: Option<&OsString>) -> Result<Vec<&'a str>, String> {
+    let separators = [',', ';'];
+    let loose = next
+        .and_then(|next| next.to_str())
+        .filter(|next| !next.starts_with('-') && !matches!(*next, "." | "..") && !next.contains(['\\', '/', ':']));
+    if let Some(next) = loose {
+        let first = raw.trim_end_matches(separators);
+        let second = next.trim_matches(separators);
+        return Err(format!(
+            "Depois de {flag} {raw} veio \"{next}\". Para vários nomes, escreva sem espaço: {flag} {first},{second}. Para a pasta, use .\\{second}."
+        ));
+    }
+    Ok(raw.split(separators).map(str::trim).filter(|name| !name.is_empty()).collect())
+}
+
 fn starts_like_option(arg: &OsStr) -> bool {
     arg.to_str().is_some_and(|s| s.starts_with('-') || s.starts_with('/'))
 }
@@ -591,7 +640,7 @@ Consultas (nada é removido):
   programas            programas instalados, do maior para o menor
   sobras               pastas deixadas por programas desinstalados
   caches               caches, Lixeira e Downloads, e como limpar
-  disco [PASTA]        espaço na pasta ou unidade; sem PASTA, lista unidades
+  disco [PASTA..]      espaço ocupado; sem PASTA, lista unidades
   duplicados [PASTA..] arquivos iguais (SHA-256); sem PASTA, unidades fixas
   registro             referências mortas (ou --busca / --origem TEXTO)
   analisar PROGRAMA    o que um programa tem no disco e no Registro
@@ -611,6 +660,7 @@ Remoção (sempre para a Lixeira, em duas etapas):
   Recusa pastas do Windows, apps instalados e itens alterados.
   O espaço só volta quando a Lixeira é esvaziada.
 
+  instalar-comando [--desfazer]  copia o Rastro para uma pasta fixa no PATH do usuário
   ajuda | --versao        esta ajuda ou a versão
 
 Opções:
@@ -620,8 +670,8 @@ Opções:
   programas:    --busca TEXTO  --ordem tamanho|nome  --sistema  --rapido  --max-idade MIN  --atualizar
   sobras:       --max-idade MIN (padrão 30)  --atualizar
   caches:       --max-idade MIN (padrão 30)
-  disco:        --profundidade 1..10  --arquivos  --tipos  --busca TEXTO  --ext EXT1,EXT2  --min-mb N
-                --max-idade MIN (padrão 10)  --atualizar
+  disco:        --profundidade 1..10  --arquivos  --tipos  --busca TEXTO  --ext EXT,EXT  --min-mb N
+                --pastas NOME,NOME  --mais-antigo-que DIAS  --max-idade MIN (padrão 10)  --atualizar
   duplicados:   --min-mb N (padrão 1)  --tecnicos  --preparar-remocao [--so-verificar] [--incluir-saves]
                 --max-idade MIN (padrão 10)  --atualizar
   registro:     --busca TEXTO  --origem TEXTO  --limpar-hkcu [--so-verificar]  --confirmar-registro ID
@@ -675,12 +725,14 @@ pub fn run(command: &Command, options: &Options) -> i32 {
         Command::Programs => commands::programs(options),
         Command::Leftovers => commands::leftovers(options),
         Command::Caches => caches::caches(options),
-        Command::Disk(path) => commands::disk(path.as_deref(), options),
+        Command::Disk(folders) => commands::disk(folders, options),
         Command::Registry => registry::registry(options),
         Command::Analyze(program) => uninstall::analyze(program, options),
         Command::Uninstall(program) => uninstall::uninstall(program, options),
         Command::History => history::history(options),
         Command::Summary => commands::summary(options),
+        Command::AddToPath => command_path::install(options),
+        Command::RemoveFromPath => command_path::uninstall(options),
     };
     match result {
         Ok(text) => {
@@ -776,9 +828,10 @@ mod tests {
 
     #[test]
     fn json_flag_works_anywhere_including_usage_errors() {
-        let Launch::Run(Command::Disk(None), options) = launch(&["--json", "disco"]) else {
+        let Launch::Run(Command::Disk(folders), options) = launch(&["--json", "disco"]) else {
             panic!("--json disco");
         };
+        assert!(folders.is_empty());
         assert!(options.json);
 
         for args in [
@@ -802,10 +855,10 @@ mod tests {
         };
         assert_eq!(paths, [PathBuf::from("--estranho.txt")]);
 
-        let Launch::Run(Command::Disk(Some(path)), _) = launch(&["disco", "--", "--pasta"]) else {
+        let Launch::Run(Command::Disk(folders), _) = launch(&["disco", "--", "--pasta"]) else {
             panic!("disco --");
         };
-        assert_eq!(path, PathBuf::from("--pasta"));
+        assert_eq!(folders, [PathBuf::from("--pasta")]);
 
         let Launch::Run(Command::Analyze(name), _) = launch(&["analisar", "--", "--app"]) else {
             panic!("analisar --");
@@ -835,7 +888,7 @@ mod tests {
             (Some(5), Order::Name, Some(900), true, true)
         );
 
-        let Launch::Run(Command::Disk(Some(path)), options) = launch(&[
+        let Launch::Run(Command::Disk(folders), options) = launch(&[
             "disco",
             r"C:\Users",
             "--profundidade",
@@ -852,16 +905,16 @@ mod tests {
         ]) else {
             panic!("disco");
         };
-        assert_eq!(path, PathBuf::from(r"C:\Users"));
+        assert_eq!(folders, [PathBuf::from(r"C:\Users")]);
         assert_eq!(
             (options.depth, options.max_age, options.files, options.min_mb),
-            (2, Some(180), true, Some(10))
+            (Some(2), Some(180), true, Some(10))
         );
         assert_eq!(options.search.as_deref(), Some("dump"));
         assert_eq!(options.exts, vec!["log", "tmp"]);
 
         // Large `--max-idade` saturates instead of overflowing.
-        let Launch::Run(Command::Disk(None), options) =
+        let Launch::Run(Command::Disk(_), options) =
             launch(&["disco", "--max-idade", &usize::MAX.to_string()])
         else {
             panic!("saturating max-idade");
@@ -869,7 +922,30 @@ mod tests {
         assert_eq!(options.max_age, Some(u64::MAX));
 
         assert!(usage(&["sobras", "--arquivos"]), "--arquivos is only for disco");
-        assert!(usage(&["disco", r"C:\", r"D:\"]), "one folder at a time");
+        let Launch::Run(Command::Disk(folders), options) =
+            launch(&["disco", r"C:\A", "--pastas", "build, Target", r"D:\B", "--mais-antigo-que", "90"])
+        else {
+            panic!("disco --pastas");
+        };
+        assert_eq!(folders, [PathBuf::from(r"C:\A"), PathBuf::from(r"D:\B")]);
+        assert_eq!(options.folder_names, ["build", "Target"]);
+        assert_eq!(options.older_than_days, Some(90));
+        assert!(usage(&["sobras", "--mais-antigo-que", "90"]));
+        for args in [
+            &["disco", ".", "--pastas", "build", "target"][..],
+            &["disco", ".", "--pastas", "build,", "target"][..],
+            &["disco", ".", "--pastas", "build", ".venv"][..],
+            &["disco", ".", "--ext", "log", "tmp"][..],
+        ] {
+            assert!(usage(args), "a list with spaces is not a folder: {args:?}");
+        }
+        assert!(!usage(&["disco", "--pastas", "build", r".\target"]));
+        assert!(!usage(&["disco", "--ext", "log", "."]));
+        assert!(!usage(&["disco", "--ext", "log", "C:"]));
+        assert!(usage(&["disco", r"C:\", "--pastas", ","]), "no names");
+        assert!(usage(&["disco", "--pastas", r"C:\A"]), "names, not paths");
+        assert!(usage(&["disco", r"C:\", "--pastas", "build", "--busca", "x"]));
+        assert!(usage(&["disco", r"C:\", "--ext", "log", "--pastas", "build"]));
         assert!(usage(&["disco", r"C:\", "--ext", ",,"]), "empty extensions");
         assert!(usage(&["programas", "--limite"]), "a value is missing");
         assert!(usage(&["programas", "--limite", "muitos"]));
@@ -925,6 +1001,20 @@ mod tests {
         assert!(usage(&["remover", "--so-verificar", "--confirmar", "0a1b2c3d"]));
         assert!(usage(&["remover", "--confirmar"]));
         assert!(usage(&["sobras", "--incluir-saves"]));
+    }
+
+    #[test]
+    fn the_command_is_installed_and_taken_back() {
+        assert_eq!(
+            launch(&["instalar-comando"]),
+            Launch::Run(Command::AddToPath, Options::default())
+        );
+        assert_eq!(
+            launch(&["instalar-comando", "--desfazer"]),
+            Launch::Run(Command::RemoveFromPath, Options::default())
+        );
+        assert!(usage(&["instalar-comando", r"C:\A"]));
+        assert!(usage(&["resumo", "--desfazer"]));
     }
 
     #[test]
@@ -991,7 +1081,7 @@ mod tests {
         };
         assert_eq!((options.max_age, options.json), (Some(1200), true));
         assert!(usage(&["resumo", "--limite", "5"]));
-        assert!(HELP.len() < 3_100, "HELP should stay concise ({} bytes)", HELP.len());
+        assert!(HELP.len() < 3_300, "HELP should stay concise ({} bytes)", HELP.len());
     }
 
     #[test]
@@ -1003,7 +1093,7 @@ mod tests {
         else {
             panic!("disco depth 10");
         };
-        assert_eq!(opts.depth, 10);
+        assert_eq!(opts.depth, Some(10));
 
         // duplicados default limit is 10 vs explicit --limite; --preparar-remocao gates removal flags.
         let Launch::Run(Command::Duplicates(_), opts) = launch(&["duplicados"]) else {
